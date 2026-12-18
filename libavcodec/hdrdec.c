@@ -98,8 +98,6 @@ static int hdr_decode_frame(AVCodecContext *avctx, AVFrame *p,
 
     bytestream2_init(&gb, avpkt->data, avpkt->size);
     hdr_get_line(&gb, line, sizeof(line));
-    /* Both Radiance signatures are standard ("#?RGBE" is written by several
-     * tools); a repeated signature line is skipped by the header loop. */
     if (memcmp("#?RADIANCE\n", line, 11) && memcmp("#?RGBE\n", line, 7))
         return AVERROR_INVALIDDATA;
 
@@ -128,7 +126,7 @@ static int hdr_decode_frame(AVCodecContext *avctx, AVFrame *p,
         ;
     }
 
-    if (bytestream2_get_bytes_left(&gb) < height * 4)
+    if (bytestream2_get_bytes_left(&gb) < height * 4LL)
         return AVERROR_INVALIDDATA;
 
     if ((ret = ff_set_dimensions(avctx, width, height)) < 0)

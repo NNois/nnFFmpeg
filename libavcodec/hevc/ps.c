@@ -25,12 +25,13 @@
 
 #include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
-#include "golomb.h"
-#include "h2645_vui.h"
+#include "libavutil/refstruct.h"
+
+#include "libavcodec/golomb.h"
+#include "libavcodec/h2645_vui.h"
 #include "data.h"
 #include "ps.h"
-#include "profiles.h"
-#include "libavutil/refstruct.h"
+#include "libavcodec/profiles.h"
 
 static const uint8_t default_scaling_list_intra[] = {
     16, 16, 16, 16, 17, 18, 21, 24,
@@ -1939,11 +1940,10 @@ static void delta_dlt(GetBitContext *gb, HEVCPPS *pps)
             len = av_log2(max_diff) + 1;
             min_diff_minus1 = get_bits(gb, len);
         }
-        if (max_diff > (min_diff_minus1 + 1))
-            for (int k = 1; k < num_val_delta_dlt; k++) {
-                len = av_log2(max_diff - (min_diff_minus1 + 1)) + 1;
-                skip_bits(gb, len); // delta_val_diff_minus_min
-            }
+        if (max_diff > (min_diff_minus1 + 1)) {
+            len = av_log2(max_diff - (min_diff_minus1 + 1)) + 1;
+            skip_bits_long(gb, (num_val_delta_dlt - 1) * len); // delta_val_diff_minus_min
+        }
     }
 }
 
@@ -1959,8 +1959,7 @@ static int pps_3d_extension(GetBitContext *gb, AVCodecContext *avctx,
             if (get_bits1(gb)) { // dlt_flag[i]
                 if (!get_bits1(gb)) { // dlt_pred_flag[i]
                     if (get_bits1(gb)) { // dlt_val_flags_present_flag[i]
-                        for (int j = 0; j <= ((1 << (pps->pps_bit_depth_for_depth_layers_minus8 + 8)) - 1); j++)
-                            skip_bits1(gb); // dlt_value_flag[i][j]
+                        skip_bits_long(gb, 1 << (pps->pps_bit_depth_for_depth_layers_minus8 + 8)); // dlt_value_flag[i][j]
                     } else
                         delta_dlt(gb, pps);
                 }
@@ -2019,9 +2018,9 @@ static int pps_scc_extension(GetBitContext *gb, AVCodecContext *avctx,
     pps->pps_curr_pic_ref_enabled_flag = get_bits1(gb);
     if (pps->residual_adaptive_colour_transform_enabled_flag = get_bits1(gb)) {
         pps->pps_slice_act_qp_offsets_present_flag = get_bits1(gb);
-        pps->pps_act_y_qp_offset  = get_se_golomb(gb) - 5;
-        pps->pps_act_cb_qp_offset = get_se_golomb(gb) - 5;
-        pps->pps_act_cr_qp_offset = get_se_golomb(gb) - 3;
+        pps->pps_act_y_qp_offset  = get_se_golomb(gb) - 5U;
+        pps->pps_act_cb_qp_offset = get_se_golomb(gb) - 5U;
+        pps->pps_act_cr_qp_offset = get_se_golomb(gb) - 3U;
 
 #define CHECK_QP_OFFSET(name) (pps->pps_act_ ## name ## _qp_offset <= -12 || \
                                pps->pps_act_ ## name ## _qp_offset >= 12)

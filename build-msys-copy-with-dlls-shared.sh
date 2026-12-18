@@ -1,6 +1,6 @@
 #!/bin/bash
 # Copy FFmpeg executables with required DLLs to make them portable
-# FFmpeg 8.1.2 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026
+# FFmpeg 9.1 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026
 
 set -e
 
@@ -36,7 +36,7 @@ if [ ! -d "$FFMPEG_BIN" ]; then
 fi
 
 echo "=========================================="
-echo "FFmpeg 8.1.2 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
+echo "FFmpeg 9.1 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
 echo "Copying with DLLs"
 echo "=========================================="
 echo ""

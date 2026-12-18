@@ -1,6 +1,6 @@
 #!/bin/bash
 # Rebuild FFmpeg with shared DLLs (required for mpv to use custom codecs)
-# FFmpeg 8.1.2 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026
+# FFmpeg 9.1 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026
 # This produces DLLs that must be bundled alongside the executables
 
 set -e
@@ -111,7 +111,7 @@ else
 fi
 
 echo "=========================================="
-echo "FFmpeg 8.1.2 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
+echo "FFmpeg 9.1 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
 echo "Rebuilding with SHARED DLLs (mpv-compatible)"
 echo "=========================================="
 echo ""
@@ -177,7 +177,7 @@ echo "  - Image: --enable-libwebp (WebP encoder, web version of transparent imag
 echo "  - Audio: --enable-libvorbis --enable-libopus --enable-libmp3lame --enable-libfdk-aac"
 echo "  - HAP: --enable-libsnappy + basis_universal (BC7/BC6H static link)"
 echo "  - KTX2: ktx2 encoder/decoder (BC7 + mip levels + zstd of basis_universal)"
-echo "  - Vulkan: --enable-vulkan --enable-libshaderc"
+echo "  - Vulkan: --enable-vulkan"
 echo "  - libplacebo (SR shaders): ${PLACEBO_ENABLE:-disabled (pacman -S mingw-w64-x86_64-libplacebo)}"
 echo "  - RTX VSR (sr_rtx): ${RTXVSR_ENABLE:-disabled (run ./build-msys-prepare-rtxvideosdk.sh)}"
 echo "  - Text: --enable-libfreetype --enable-libharfbuzz --enable-libfribidi --enable-libfontconfig (drawtext)"
@@ -256,7 +256,6 @@ echo ""
     --enable-libsrt \
     --enable-openssl \
     --enable-vulkan \
-    --enable-libshaderc \
     --enable-d3d11va \
     --enable-d3d12va \
     --enable-ffnvcodec \
@@ -313,7 +312,7 @@ echo "=========================================="
 echo "✓ Build Complete!"
 echo "=========================================="
 echo ""
-echo "FFmpeg 8.1.2 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
+echo "FFmpeg 9.1 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
 echo "Build type: SHARED DLLs (bundle required)"
 echo "Build features:"
 echo "  - Hap R support (FourCC: 'Hap7') - BC7 via basis_universal"
@@ -430,7 +429,7 @@ fi
 
 echo ""
 echo "=========================================="
-echo "FFmpeg 8.1.2 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
+echo "FFmpeg 9.1 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
 echo "Portable Build Complete"
 echo "=========================================="
 echo ""

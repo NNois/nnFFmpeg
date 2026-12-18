@@ -190,7 +190,6 @@ fi
     --enable-d3d11va \
     --enable-zlib \
     --disable-vulkan \
-    --disable-libshaderc \
     --prefix="$target_prefix" \
     --extra-cflags="/O2 $ZLIB_CFLAGS $VPX_CFLAGS $SDL2_CFLAGS $DAV1D_CFLAGS" \
     --extra-ldflags="$ZLIB_LDFLAGS $VPX_LDFLAGS $SDL2_LDFLAGS $DAV1D_LDFLAGS" \

@@ -30,7 +30,7 @@ function Test-Admin {
 }
 
 Write-Host "=========================================="
-Write-Host "FFmpeg 8.1.2 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
+Write-Host "FFmpeg 9.1 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
 Write-Host "MSYS2 Bootstrap"
 Write-Host "=========================================="
 Write-Host ""

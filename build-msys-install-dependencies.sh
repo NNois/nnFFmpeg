@@ -1,12 +1,12 @@
 #!/bin/bash
 # Install all MSYS2 dependencies for FFmpeg compilation with HAP support
-# FFmpeg 8.1.2 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026
+# FFmpeg 9.1 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026
 # Run this in MSYS2 MINGW64 terminal
 
 set -e
 
 echo "=========================================="
-echo "FFmpeg 8.1.2 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
+echo "FFmpeg 9.1 - Broadcast Edition - Made with ❤️ by Alternative Developpement 2026"
 echo "Build Dependencies Installer"
 echo "=========================================="
 echo ""
