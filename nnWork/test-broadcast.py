@@ -22,9 +22,9 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-def run(tool, *args, data=None):
-    cmd = [BIN / (tool + ".exe"), "-v", "error", *args]
-    return subprocess.run(cmd, input=data, stdout=subprocess.PIPE,
+def run(tool, *args, data=None, cwd=None):
+    cmd = [BIN / (tool + (".exe" if sys.platform == "win32" else "")), "-v", "error", *args]
+    return subprocess.run(cmd, input=data, cwd=cwd, stdout=subprocess.PIPE,
                           check=True, timeout=60).stdout
 
 
@@ -131,7 +131,31 @@ def test_hevc10(folder):
     print("OK libx265 10-bit alpha")
 
 
+def test_filters(folder):
+    # Relative paths avoid escaping Windows drive letters in filtergraphs.
+    def frame(vf, data):
+        return run("ffmpeg", "-f", "rawvideo", "-pixel_format", "rgba",
+                   "-video_size", f"{SIZE}x{SIZE}", "-i", "pipe:0",
+                   "-vf", vf, "-frames:v", "1", "-threads", "1",
+                   "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1", data=data, cwd=folder)
+
+    black = bytes((0, 0, 0, 255)) * PIXELS
+    (folder / "test.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\nHD\n", encoding="utf-8")
+    run("ffmpeg", "-i", "test.srt", "test.ass", cwd=folder)
+    for vf in ("subtitles=test.srt", "ass=test.ass"):
+        image = frame(vf, black)
+        check(len(image) == len(black) and max(image[0::4]) > 50, vf + ": no visible text")
+        print("OK", vf)
+    # A two-point RGB inversion checks the actual transformation and preserves A.
+    (folder / "invert.cube").write_text("LUT_1D_SIZE 2\n1 1 1\n0 0 0\n", encoding="ascii")
+    result = frame("ocio=filetransform=invert.cube:format=rgba", RGBA)
+    expected = b"".join(bytes((205, 75, 165, a)) for a in ALPHA)
+    check(len(result) == len(expected) and max(abs(x - y) for x, y in zip(expected, result)) <= 1,
+          "OCIO: incorrect colour or alpha")
+    print("OK OpenColorIO RGBA")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="ff-broadcast-") as tmp:
-        for test in (test_hap, test_ktx2, test_alpha, test_hevc10):
+        for test in (test_hap, test_ktx2, test_alpha, test_hevc10, test_filters):
             test(Path(tmp))

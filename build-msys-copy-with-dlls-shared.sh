@@ -22,8 +22,8 @@ FLOCON_DIR="${FLOCON_DIR:-/c/AD/AdFlocon/libs/ffmpeg/win64}"
 # so its dependencies can only be resolved correctly from the destination
 # directory, once those DLLs are in place.
 MPV_SRC="${MPV_SRC:-/c/ff/mpv}"
-# The previous mpv build imports avcodec-62.dll. Keep one build per worktree.
-MPV_BUILD_DIR="${MPV_BUILD_DIR:-$PWD/build-mpv}"
+# Recreate mpv alongside its matching FFmpeg ABI on every full build.
+MPV_BUILD_DIR="${MPV_BUILD_DIR:-$PWD/build/mpv}"
 MPV_EXE="$MPV_BUILD_DIR/mpv.exe"
 MPV_COM="$MPV_BUILD_DIR/mpv.com"
 

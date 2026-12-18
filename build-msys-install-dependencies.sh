@@ -49,7 +49,8 @@ echo "Step 3: Installing codec libraries..."
 # script never overwrites a good build and only offers the source build when
 # it is actually missing.
 X265_OK=false
-if command -v /mingw64/bin/x265 >/dev/null 2>&1 && \
+if pkg-config --atleast-version=4.4 x265 && \
+   command -v /mingw64/bin/x265 >/dev/null 2>&1 && \
    /mingw64/bin/x265 --version 2>&1 | grep -q "8bit+10bit+12bit" && \
    /mingw64/bin/x265 --help 2>/dev/null | grep -qi -- "--alpha"; then
     X265_OK=true
@@ -85,6 +86,9 @@ pacman -S --needed --noconfirm \
     mingw-w64-x86_64-bzip2 \
     mingw-w64-x86_64-zimg \
     mingw-w64-x86_64-srt \
+    mingw-w64-x86_64-libass \
+    mingw-w64-x86_64-opencolorio \
+    mingw-w64-x86_64-libvpl \
     mingw-w64-x86_64-freetype \
     mingw-w64-x86_64-harfbuzz \
     mingw-w64-x86_64-fribidi \

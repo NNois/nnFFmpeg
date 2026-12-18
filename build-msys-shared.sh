@@ -4,6 +4,7 @@
 # This produces DLLs that must be bundled alongside the executables
 
 set -e
+source ./build-common.sh
 
 LOG_FILE="${FFMPEG_BUILD_LOG:-build-msys-shared.log}"
 : > "$LOG_FILE"
@@ -125,19 +126,25 @@ if ! pkg-config --exists 'ffnvcodec >= 12.1.14.0'; then
 fi
 echo "NVENC headers: $(pkg-config --modversion ffnvcodec)"
 
-# drawtext needs freetype2 AND harfbuzz (hard deps in configure); fribidi and
-# fontconfig are optional but we always ship them. Checked before 'make clean'
-# so a missing package does not destroy the previous build.
-for pair in "freetype2:freetype" "harfbuzz:harfbuzz" "fribidi:fribidi" "fontconfig:fontconfig"; do
+# Fail before cleaning if the text, colour or Intel runtime is missing.
+for pair in "freetype2:freetype" "harfbuzz:harfbuzz" "fribidi:fribidi" "fontconfig:fontconfig" \
+            "libass:libass" "OpenColorIO:opencolorio" "vpl >= 2.6:libvpl"; do
     pc="${pair%%:*}"
-    pkg="${pair##*:}"
     if ! pkg-config --exists "$pc"; then
-        echo "ERROR: $pc missing (needed by the drawtext filter). In MSYS2 MINGW64 run:"
-        echo "  pacman -S --needed mingw-w64-x86_64-$pkg"
+        echo "ERROR: $pc required. Run pacman -S --needed mingw-w64-x86_64-${pair##*:}"
         exit 1
     fi
+    echo "${pc%% *}: $(pkg-config --modversion "${pc%% *}")"
 done
-echo "drawtext deps: freetype $(pkg-config --modversion freetype2), harfbuzz $(pkg-config --modversion harfbuzz), fribidi $(pkg-config --modversion fribidi), fontconfig $(pkg-config --modversion fontconfig)"
+
+# x265 from pacman lacks the alpha path. An older copy also has a different ABI.
+if ! pkg-config --atleast-version=4.4 x265 ||
+   ! /mingw64/bin/x265 --version 2>&1 | grep -q '8bit+10bit+12bit' ||
+   ! /mingw64/bin/x265 --help 2>&1 | grep -qi -- '--alpha'; then
+    echo "ERROR: run ./build-msys-prepare-x265-with-alpha.sh for x265 4.4 multilib + alpha."
+    exit 1
+fi
+echo "x265: $(pkg-config --modversion x265) multilib + alpha"
 
 # WebP ENCODER (libwebp): AdFlocon's web version of an image WITH alpha is a
 # WebP (the only common web image format that carries it). FFmpeg only ships a
@@ -170,11 +177,8 @@ rm -f ./*.dll 2>/dev/null || true
 
 echo ""
 echo "Step 2: Configuring build options (SHARED BUILD):"
-echo "  - Core: --enable-gpl --enable-version3 --enable-nonfree --disable-debug"
-echo "  - Link: --enable-shared --disable-static"
-echo "  - Video: --enable-libx264 --enable-libx265 --enable-libvpx --enable-libaom --enable-libsvtav1 --enable-libdav1d --enable-libzimg"
-echo "  - Image: --enable-libwebp (WebP encoder, web version of transparent images)"
-echo "  - Audio: --enable-libvorbis --enable-libopus --enable-libmp3lame --enable-libfdk-aac"
+echo "  - Common: ${BROADCAST_COMMON_FLAGS[*]}"
+echo "  - Hardware encoders: NVIDIA NVENC and Intel Quick Sync (oneVPL)"
 echo "  - HAP: --enable-libsnappy + basis_universal (BC7/BC6H static link)"
 echo "  - KTX2: ktx2 encoder/decoder (BC7 + mip levels + zstd of basis_universal)"
 echo "  - Vulkan: --enable-vulkan"
@@ -188,34 +192,6 @@ echo "  - Hardware Decode: --enable-d3d11va --enable-d3d12va"
 echo "  - CFLAGS: -O3 $BASISU_CFLAGS"
 echo ""
 
-# Preflight: show which x265 will be used
-echo "Step 2.5: Preflight x265 check..."
-if command -v pkg-config >/dev/null 2>&1; then
-    if pkg-config --exists x265; then
-        echo "✓ pkg-config x265 version: $(pkg-config --modversion x265)"
-        echo "✓ pkg-config x265 libs: $(pkg-config --libs x265)"
-        echo "✓ pkg-config x265 cflags: $(pkg-config --cflags x265)"
-    else
-        echo "⚠️  pkg-config cannot find x265"
-    fi
-else
-    echo "⚠️  pkg-config not found"
-fi
-if command -v /mingw64/bin/x265 >/dev/null 2>&1; then
-    /mingw64/bin/x265 --help 2>/dev/null | grep -qi -- "--alpha" \
-        && echo "✓ /mingw64/bin/x265 reports alpha support" \
-        || echo "⚠️  /mingw64/bin/x265 does not mention alpha"
-    # A 10-bit-only x265 accepts yuva420p but fills the alpha layer with the
-    # base luma (x265 only implements the 8-bit alpha input path at
-    # X265_DEPTH == 8). Multilib is what makes 8-bit alpha correct.
-    /mingw64/bin/x265 --version 2>&1 | grep -q "8bit+10bit+12bit" \
-        && echo "✓ /mingw64/bin/x265 is a 8+10+12 bit multilib" \
-        || echo "⚠️  /mingw64/bin/x265 is NOT multilib - 8-bit HEVC alpha will be wrong (run ./build-msys-prepare-x265-with-alpha.sh)"
-else
-    echo "⚠️  /mingw64/bin/x265 not found"
-fi
-echo ""
-
 # Note: Shared build is required so mpv can load custom FFmpeg codecs.
 # Note: --disable-w32threads --enable-pthreads is REQUIRED for DeckLink.
 # DeckLink devices are C++ (decklink_*.cpp) and pull in libavutil/thread.h;
@@ -226,35 +202,11 @@ echo ""
 # leaving w32threads on and making configure die "pthreads requested but not
 # found". Disabling w32threads explicitly lets pthreads detection run.
 ./configure \
-    --enable-gpl \
-    --enable-version3 \
-    --enable-nonfree \
-    --disable-debug \
-    --enable-shared \
-    --disable-static \
+    "${BROADCAST_COMMON_FLAGS[@]}" \
     --disable-w32threads \
     --enable-pthreads \
     --prefix="$FFMPEG_PREFIX" \
-    --enable-zlib \
-    --enable-libsnappy \
-    --enable-libx264 \
-    --enable-libx265 \
-    --enable-libvpx \
-    --enable-libaom \
-    --enable-libsvtav1 \
-    --enable-libdav1d \
-    --enable-libvorbis \
-    --enable-libopus \
-    --enable-libmp3lame \
-    --enable-libfdk-aac \
-    --enable-libzimg \
-    --enable-libwebp \
-    --enable-libfreetype \
-    --enable-libharfbuzz \
-    --enable-libfribidi \
-    --enable-libfontconfig \
-    --enable-libsrt \
-    --enable-openssl \
+    --enable-libvpl \
     --enable-vulkan \
     --enable-d3d11va \
     --enable-d3d12va \
@@ -272,22 +224,14 @@ echo ""
 
 echo ""
 echo "Step 3: Checking Broadcast Edition features..."
-features=(FFMPEG FFPROBE FFPLAY FFNVCODEC NVENC H264_NVENC_ENCODER
-          HAP_ENCODER HAP_DECODER BINK2_DECODER DRAWTEXT_FILTER
-          KTX2_ENCODER KTX2_DECODER IMAGE_KTX2_PIPE_DEMUXER
-          LIBX265_ENCODER HEVC_DECODER LIBWEBP_ENCODER
-          LIBVPX_VP8_ENCODER LIBVPX_VP8_DECODER LIBVPX_VP9_ENCODER LIBVPX_VP9_DECODER)
+features=(FFPLAY BINK2_DECODER D3D11VA D3D12VA
+          FFNVCODEC NVENC H264_NVENC_ENCODER HEVC_NVENC_ENCODER AV1_NVENC_ENCODER
+          LIBVPL H264_QSV_ENCODER HEVC_QSV_ENCODER AV1_QSV_ENCODER)
 if [ -n "$NDISDK_ENABLE" ]; then features+=(LIBNDI_NEWTEK_INDEV LIBNDI_NEWTEK_OUTDEV); fi
 if [ -n "$DECKLINK_ENABLE" ]; then features+=(DECKLINK_INDEV DECKLINK_OUTDEV); fi
 if [ -n "$PLACEBO_ENABLE" ]; then features+=(LIBPLACEBO_FILTER); fi
 if [ -n "$RTXVSR_ENABLE" ]; then features+=(SR_RTX_FILTER); fi
-for feature in "${features[@]}"; do
-    if ! grep -q "^CONFIG_$feature=yes$" ffbuild/config.mak; then
-        echo "ERROR: CONFIG_$feature was disabled by configure."
-        exit 1
-    fi
-done
-echo "Enabled: ${features[*]}"
+check_broadcast_features "${features[@]}"
 
 # git describe can pick an 8.x tag from the other parent of a release merge.
 export REVISION="n$(<RELEASE)"

@@ -11,6 +11,21 @@
 - [SUPER-RESOLUTION.md](SUPER-RESOLUTION.md) — upscale IA avec alpha : libplacebo + shaders CNN, filtre `sr_rtx` (NVIDIA RTX VSR)
 - [LIBVPXENC.md](LIBVPXENC.md) — VP9 alpha : auto-sélection du pixel format (formats expérimentaux masqués), erreur ABI libvpx
 
+## Socle commun et accélération
+
+[`build-common.sh`](../build-common.sh) regroupe les options de configuration et les
+contrôles des codecs, de SRT, des sous-titres (`ass`, `subtitles`) et d’OpenColorIO
+(`ocio`). Le script Windows y ajoute les SDK, les pilotes vidéo et les chemins de
+liaison locaux. Les tests vérifient le rendu de texte et l’effet d’une LUT sur les
+couleurs et l’alpha.
+
+Sous Windows, le pilote Intel et le matériel déterminent quels encodeurs
+`h264_qsv`, `hevc_qsv` et `av1_qsv` fonctionnent. Sélectionner l’encodeur explicitement.
+NVENC et Quick Sync coexistent. Le partage de textures D3D11 de Flocon est propre à
+Windows. Les futurs portages nécessiteront un chemin natif pour les textures, par
+exemple DMA-BUF et VA-API sous Linux ou IOSurface et VideoToolbox sous macOS.
+Le profil commun ne construit pas à lui seul ces deux cibles.
+
 ## Compiler sous Windows
 
 Utiliser le terminal **MSYS2 MINGW64**, à la racine de `nnBroadcastEdition-9`.
@@ -19,7 +34,7 @@ administrateur puis `./build-msys-install-dependencies.sh` dans MINGW64.
 
 1. Préparer les bibliothèques statiques avec `./build-msys-prepare-basis-universal.sh` et
    `./build-msys-prepare-bink2sdk.sh`. Le BC7, le BC6H et Zstandard viennent de Basis Universal.
-2. Si x265 n’a pas déjà l’alpha et les trois profondeurs 8/10/12 bits, lancer
+2. Pour installer x265 4.4 avec alpha en 8/10/12 bits, lancer
    `./build-msys-prepare-x265-with-alpha.sh`. Ce script installe x265 dans `/mingw64`.
 3. Préparer les options matérielles et les shaders selon le poste. Le script de build
    active les composants dont il trouve les en-têtes et bibliothèques.
@@ -48,7 +63,7 @@ Ils ne sollicitent ni le réseau NDI ni une sortie SDI.
 Les exécutables FFmpeg et leurs DLL sont dans `build/bin`. Pour y associer mpv,
 lancer `./build-msys-copy-with-dlls-shared.sh` sans argument et accepter la
 recompilation de mpv. Le script utilise le projet `/c/ff/mpv` (variable `MPV_SRC`)
-et construit le lecteur dans `build-mpv/` à côté de `build/`. Les propositions de
+et construit le lecteur dans `build/mpv/`. Les propositions de
 copie vers les applications peuvent être refusées.
 
 Pour copier les binaires déjà compilés vers un dossier de test existant, utiliser
