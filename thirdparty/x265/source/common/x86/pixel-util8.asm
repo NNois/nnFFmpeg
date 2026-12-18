@@ -1280,97 +1280,35 @@ cglobal nquant, 3,5,7
     RET
 %if ARCH_X86_64 == 1
 INIT_ZMM avx512
-cglobal nquant, 3,5,22
-%if UNIX64 == 0
-    vpbroadcastd m4, r4m
-%else ; Mac
-    movd         xm4, r4m
-    vpbroadcastd  m4, xm4
-%endif
-
-    vbroadcasti32x8  m6, [pw_1]
-    mov         r4d, r5m
-    pxor         m5, m5
-    movd        xm3, r3m
-    sub         r4d, 16
-    je          .coeff16
-    add         r4d, 16
-    shr         r4d, 5
-    jmp         .loop
-
-.coeff16:
-    pmovsxwd         m16, [r0]
-    pabsd            m17, m16
-    pmulld           m17, [r1]
-    paddd            m17, m4
-    psrad            m17, xm3
-
-    vextracti64x4   ym19,  m17, 1
-    vextracti64x4   ym20,  m16, 1
-    psignd          ym17, ym16
-    psignd          ym19, ym20
-    packssdw        ym17, ym19
-    vpermq          ym17, ym17, q3120
-    pabsw           ym17, ym17
-    movu            [r2], ym17
-    pminuw          ym17, ym6
-    paddw           ym5,  ym17
-    pxor            m0,    m0
-    psadbw          ym5,  ym0
-    vextracti128    xm0,  ym5, 1
-    paddd           xm5,  xm0
-    pshufd          xm0,  xm5, 2
-    paddd           xm5,  xm0
-    movd            eax,  xm5
-    RET
+cglobal nquant, 3,6,5
+    movd             xm3, r3m
+    vpbroadcastd      m4, r4m
+    mov              r4d, r5m
+    xor              r3d, r3d
 
 .loop:
-    pmovsxwd         m16,  [r0]
-    pabsd            m17,  m16
-    pmulld           m17,  [r1]
-    paddd            m17,  m4
-    psrad            m17,  xm3
-    vextracti64x4   ym19,  m17, 1
-    vextracti64x4   ym20,  m16, 1
-    psignd          ym17, ym16
-    psignd          ym19, ym20
-    packssdw        ym17, ym19
+    pmovsxwd          m0, [r0]
+    pabsd             m1, m0
+    pmulld            m1, [r1]
+    paddd             m1, m4
+    psrad             m1, xm3
+    psrad             m0, 31
+    pxor              m1, m0
+    psubd             m1, m0
+    vpmovsdw         ym1, m1
+    pabsw            ym1, ym1
+    movu            [r2], ym1
+    vptestmw          k1, ym1, ym1
+    kmovw            r5d, k1
+    popcnt           r5d, r5d
+    add              r3d, r5d
 
-    pmovsxwd         m16, [r0 + mmsize/2]
-    pabsd            m18, m16
-    pmulld           m18, [r1 + mmsize]
-    paddd            m18,  m4
-    psrad            m18, xm3
-    vextracti64x4   ym21,  m18, 1
-    vextracti64x4   ym20,  m16, 1
-    psignd          ym18, ym16
-    psignd          ym21, ym20
-    packssdw        ym18, ym21
-    vinserti64x4     m17,  m17, ym18, 1
-    vpermq           m17,  m17, q3120
-
-    pabsw            m17, m17
-    movu            [r2], m17
-
-    add               r0, mmsize
-    add               r1, mmsize * 2
-    add               r2, mmsize
-
-    pminuw           m17,  m6
-    paddw             m5, m17
-
-    dec         r4d
-    jnz         .loop
-
-    pxor             m0,  m0
-    psadbw           m5,  m0
-    vextracti32x8   ym1,  m5, 1
-    paddd           ym5, ym1
-    vextracti64x2   xm1,  m5, 1
-    paddd           xm5, xm1
-    pshufd          xm1, xm5, 2
-    paddd           xm5, xm1
-    movd            eax, xm5
+    add               r0, 32
+    add               r1, 64
+    add               r2, 32
+    sub              r4d, 16
+    jnz            .loop
+    mov              eax, r3d
     RET
 %endif ; ARCH_X86_64 == 1
 
@@ -2904,7 +2842,7 @@ INIT_XMM sse2
     lea            r0,               [r0 + 2 * %1]
     movhps         [r0 + %1],        m1
 %endmacro
-cglobal transpose8_internal
+cglobal_noendbr transpose8_internal
     TRANSPOSE_4x4 r5
     lea    r1,    [r1 + 2 * r2]
     lea    r0,    [r3 + 8]
@@ -3043,7 +2981,7 @@ cglobal transpose8, 3, 5, 8, dest, src, stride
 %if HIGH_BIT_DEPTH == 1
 %if ARCH_X86_64 == 1
 INIT_YMM avx2
-cglobal transpose16x8_internal
+cglobal_noendbr transpose16x8_internal
     movu         m0, [r1]
     movu         m1, [r1 + r2]
     movu         m2, [r1 + 2 * r2]
@@ -3238,7 +3176,7 @@ cglobal transpose16, 3, 5, 8, dest, src, stride
     RET
 %endif
 
-cglobal transpose16_internal
+cglobal_noendbr transpose16_internal
     TRANSPOSE_8x8 r6
     lea    r1,    [r1 + 2 * r2]
     lea    r0,    [r5 + 8]
@@ -3261,7 +3199,7 @@ cglobal transpose16_internal
 %if HIGH_BIT_DEPTH == 1
 %if ARCH_X86_64 == 1
 INIT_YMM avx2
-cglobal transpose8x32_internal
+cglobal_noendbr transpose8x32_internal
     movu         m0, [r1]
     movu         m1, [r1 + 32]
     movu         m2, [r1 + r2]
@@ -3703,7 +3641,7 @@ cglobal transpose32, 3, 5, 16
 %if HIGH_BIT_DEPTH == 1
 %if ARCH_X86_64 == 1
 INIT_YMM avx2
-cglobal transpose8x32_64_internal
+cglobal_noendbr transpose8x32_64_internal
     movu         m0, [r1]
     movu         m1, [r1 + 32]
     movu         m2, [r1 + r2]
@@ -4186,7 +4124,7 @@ cglobal transpose64, 3, 7, 4, dest, src, stride
 %if ARCH_X86_64 == 1
 INIT_YMM avx2
 
-cglobal transpose16x32_avx2
+cglobal_noendbr transpose16x32_avx2
     movu         m0, [r1]
     movu         m1, [r1 + r2]
     movu         m2, [r1 + 2 * r2]
@@ -7708,7 +7646,7 @@ cglobal pixel_var_8x8, 2,3,8
     VAR_CORE
     VAR_END 8, 8
 
-cglobal pixel_var_16x16_internal
+cglobal_noendbr pixel_var_16x16_internal
     movu      m0,    [r0]
     movu      m3,    [r0 + r1]
     DEINTB    1, 0, 4, 3, 7
@@ -8251,12 +8189,8 @@ cglobal scanPosLast, 7,11,6
     pmovmskb    r6d, m2
     mov         [r3 + r9 * 2], r6w
 
-    ; get non-zero number, POPCNT is faster
-    pabsb       m2, m2
-    psadbw      m2, m4
-    movhlps     m3, m2
-    paddd       m2, m3
-    movd        r6d, m2
+    ; Count the nonzero flags already extracted above.
+    popcnt      r6d, r6d
     mov         [r4 + r9], r6b
 
     inc         r9d

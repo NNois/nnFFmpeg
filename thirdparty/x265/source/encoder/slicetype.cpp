@@ -36,12 +36,26 @@
 #include "ratecontrol.h"
 
 #if DETAILED_CU_STATS
-#define ProfileLookaheadTime(elapsed, count) ScopedElapsedTime _scope(elapsed); count++
+#define ProfileLookaheadTimeCount(elapsed, count) ScopedElapsedTime _scope(elapsed); count++
+#define ProfileLookaheadTime(elapsed) ScopedElapsedTime _scope(elapsed)
 #else
-#define ProfileLookaheadTime(elapsed, count)
+#define ProfileLookaheadTimeCount(elapsed, count)
+#define ProfileLookaheadTime(elapsed)
 #endif
+#define MCSTF_MIN_ANCHOR_GAP    8   // min POC distance between MCSTF-filtered P anchors
+#define MCSTF_MIN_BREF_GOP_LEN  8   // the mid B-ref is MCSTF-filtered only when the mini-GOP length is greater than this
 
 using namespace X265_NS;
+
+static inline int brefMidIdx(int start, int end)
+{
+    return (start + end) / 2;
+}
+
+static inline int hierBrefTopIdx(int start, int end)
+{
+    return start + (end + 1 - start) / 2 - 1;
+}
 
 namespace {
 
@@ -95,14 +109,14 @@ uint32_t acEnergyVarHist(uint64_t sum_ssd, int shift)
     return ssd - ((uint64_t)sum * sum >> shift);
 }
 
-bool computeEdge(pixel* edgePic, pixel* refPic, pixel* edgeTheta, intptr_t stride, int height, int width, bool bcalcTheta, pixel whitePixel)
+bool computeEdge(pixel* edgePic, const pixel* refPic, pixel* edgeTheta, intptr_t stride, int height, int width, bool bcalcTheta, pixel whitePixel, int32_t* gradMag)
 {
     intptr_t rowOne = 0, rowTwo = 0, rowThree = 0, colOne = 0, colTwo = 0, colThree = 0;
     intptr_t middle = 0, topLeft = 0, topRight = 0, bottomLeft = 0, bottomRight = 0;
 
     const int startIndex = 1;
 
-    if (!edgePic || !refPic || (!edgeTheta && bcalcTheta))
+    if ((!edgePic && !gradMag) || !refPic || (!edgeTheta && bcalcTheta))
     {
         return false;
     }
@@ -140,7 +154,7 @@ bool computeEdge(pixel* edgePic, pixel* refPic, pixel* edgeTheta, intptr_t strid
                 gradientH = (float)(-3 * refPic[topLeft] + 3 * refPic[topRight] - 10 * refPic[rowTwo + colOne] + 10 * refPic[rowTwo + colThree] - 3 * refPic[bottomLeft] + 3 * refPic[bottomRight]);
                 gradientV = (float)(-3 * refPic[topLeft] - 10 * refPic[rowOne + colTwo] - 3 * refPic[topRight] + 3 * refPic[bottomLeft] + 10 * refPic[rowThree + colTwo] + 3 * refPic[bottomRight]);
                 gradientMagnitude = sqrtf(gradientH * gradientH + gradientV * gradientV);
-                if(bcalcTheta) 
+                if(bcalcTheta)
                 {
                     edgeTheta[middle] = 0;
                     radians = atan2(gradientV, gradientH);
@@ -149,10 +163,40 @@ bool computeEdge(pixel* edgePic, pixel* refPic, pixel* edgeTheta, intptr_t strid
                        theta = 180 + theta;
                     edgeTheta[middle] = (pixel)theta;
                 }
-                edgePic[middle] = (pixel)(gradientMagnitude >= EDGE_THRESHOLD ? whitePixel : blackPixel);
+                if (edgePic)
+                    edgePic[middle] = (pixel)(gradientMagnitude >= EDGE_THRESHOLD ? whitePixel : blackPixel);
+                if (gradMag)
+                    gradMag[middle] = (int32_t)gradientMagnitude;
             }
         }
         return true;
+    }
+}
+
+static void gaussianBlur5x5(pixel* dst, const pixel* src, intptr_t stride, int height, int width)
+{
+    /*  5x5 Gaussian filter (sum = 159)
+        [2   4   5   4   2]
+     1  [4   9   12  9   4]
+    --- [5   12  15  12  5]
+    159 [4   9   12  9   4]
+        [2   4   5   4   2] */
+    for (int rowNum = 2; rowNum < height - 2; rowNum++)
+    {
+        for (int colNum = 2; colNum < width - 2; colNum++)
+        {
+            const intptr_t rowOne   = (rowNum - 2) * stride, colOne   = colNum - 2;
+            const intptr_t rowTwo   = (rowNum - 1) * stride, colTwo   = colNum - 1;
+            const intptr_t rowThree =  rowNum      * stride, colThree = colNum;
+            const intptr_t rowFour  = (rowNum + 1) * stride, colFour  = colNum + 1;
+            const intptr_t rowFive  = (rowNum + 2) * stride, colFive  = colNum + 2;
+            dst[rowThree + colThree] = (pixel)((
+                2 * src[rowOne   + colOne]   +  4 * src[rowOne   + colTwo]   +  5 * src[rowOne   + colThree]   +  4 * src[rowOne   + colFour]   + 2 * src[rowOne   + colFive] +
+                4 * src[rowTwo   + colOne]   +  9 * src[rowTwo   + colTwo]   + 12 * src[rowTwo   + colThree]   +  9 * src[rowTwo   + colFour]   + 4 * src[rowTwo   + colFive] +
+                5 * src[rowThree + colOne]   + 12 * src[rowThree + colTwo]   + 15 * src[rowThree + colThree]   + 12 * src[rowThree + colFour]   + 5 * src[rowThree + colFive] +
+                4 * src[rowFour  + colOne]   +  9 * src[rowFour  + colTwo]   + 12 * src[rowFour  + colThree]   +  9 * src[rowFour  + colFour]   + 4 * src[rowFour  + colFive] +
+                2 * src[rowFive  + colOne]   +  4 * src[rowFive  + colTwo]   +  5 * src[rowFive  + colThree]   +  4 * src[rowFive  + colFour]   + 2 * src[rowFive  + colFive]) / 159);
+        }
     }
 }
 
@@ -186,37 +230,7 @@ void edgeFilter(Frame *curFrame, x265_param* param)
     src = (pixel*)curFrame->m_fencPic->m_picOrg[0];
     refPic = curFrame->m_gaussianPic + curFrame->m_fencPic->m_lumaMarginY * stride + curFrame->m_fencPic->m_lumaMarginX;
     edgePic = curFrame->m_edgePic + curFrame->m_fencPic->m_lumaMarginY * stride + curFrame->m_fencPic->m_lumaMarginX;
-    pixel pixelValue = 0;
-
-    for (int rowNum = 0; rowNum < height; rowNum++)
-    {
-        for (int colNum = 0; colNum < width; colNum++)
-        {
-            if ((rowNum >= 2) && (colNum >= 2) && (rowNum < height - 2) && (colNum < width - 2)) //Ignoring the border pixels of the picture
-            {
-                /*  5x5 Gaussian filter
-                    [2   4   5   4   2]
-                 1  [4   9   12  9   4]
-                --- [5   12  15  12  5]
-                159 [4   9   12  9   4]
-                    [2   4   5   4   2]*/
-
-                const intptr_t rowOne = (rowNum - 2)*stride, colOne = colNum - 2;
-                const intptr_t rowTwo = (rowNum - 1)*stride, colTwo = colNum - 1;
-                const intptr_t rowThree = rowNum * stride, colThree = colNum;
-                const intptr_t rowFour = (rowNum + 1)*stride, colFour = colNum + 1;
-                const intptr_t rowFive = (rowNum + 2)*stride, colFive = colNum + 2;
-                const intptr_t index = (rowNum*stride) + colNum;
-
-                pixelValue = ((2 * src[rowOne + colOne] + 4 * src[rowOne + colTwo] + 5 * src[rowOne + colThree] + 4 * src[rowOne + colFour] + 2 * src[rowOne + colFive] +
-                    4 * src[rowTwo + colOne] + 9 * src[rowTwo + colTwo] + 12 * src[rowTwo + colThree] + 9 * src[rowTwo + colFour] + 4 * src[rowTwo + colFive] +
-                    5 * src[rowThree + colOne] + 12 * src[rowThree + colTwo] + 15 * src[rowThree + colThree] + 12 * src[rowThree + colFour] + 5 * src[rowThree + colFive] +
-                    4 * src[rowFour + colOne] + 9 * src[rowFour + colTwo] + 12 * src[rowFour + colThree] + 9 * src[rowFour + colFour] + 4 * src[rowFour + colFive] +
-                    2 * src[rowFive + colOne] + 4 * src[rowFive + colTwo] + 5 * src[rowFive + colThree] + 4 * src[rowFive + colFour] + 2 * src[rowFive + colFive]) / 159);
-                refPic[index] = pixelValue;
-            }
-        }
-    }
+    gaussianBlur5x5(refPic, src, stride, height, width);
 
     if(!computeEdge(edgePic, refPic, edgeTheta, stride, height, width, true))
         x265_log(NULL, X265_LOG_ERROR, "Failed edge computation!");
@@ -819,7 +833,7 @@ uint32_t LookaheadTLD::weightCostLuma(Lowres& fenc, Lowres& ref, WeightParam& wp
 
     if (wp.wtPresent)
     {
-        int offset = wp.inputOffset << (X265_DEPTH - 8);
+        int offset = wp.inputOffset * (1 << (X265_DEPTH - 8));
         int scale = wp.inputWeight;
         int denom = wp.log2WeightDenom;
         int round = denom ? 1 << (denom - 1) : 0;
@@ -934,7 +948,7 @@ void LookaheadTLD::weightsAnalyse(Lowres& fenc, Lowres& ref)
     COPY4_IF_LT(minscore, s, minscale, curScale, minoff, curOffset, found, 1);
 
     /* Use a smaller denominator if possible */
-    if (mindenom > 0 && !(minscale & 1))
+    if (mindenom > 0 && minscale && !(minscale & 1))
     {
         unsigned long idx;
         BSF(idx, minscale);
@@ -952,7 +966,7 @@ void LookaheadTLD::weightsAnalyse(Lowres& fenc, Lowres& ref)
         // set weighted delta cost
         fenc.weightedCostDelta[deltaIndex] = minscore / origscore;
 
-        int offset = wp.inputOffset << (X265_DEPTH - 8);
+        int offset = wp.inputOffset * (1 << (X265_DEPTH - 8));
         int scale = wp.inputWeight;
         int denom = wp.log2WeightDenom;
         int round = denom ? 1 << (denom - 1) : 0;
@@ -968,15 +982,95 @@ void LookaheadTLD::weightsAnalyse(Lowres& fenc, Lowres& ref)
     }
 }
 
-Lookahead::Lookahead(x265_param *param, ThreadPool* pool)
+int32_t Lookahead::estimateNoise(Frame* curFrame)
+{
+    int      width  = curFrame->m_fencPic->m_picWidth;
+    int      height = curFrame->m_fencPic->m_picHeight;
+    intptr_t stride = curFrame->m_fencPic->m_stride;
+    const pixel* src = curFrame->m_fencPic->m_picOrg[0];
+
+    /* Blur source for Sobel: reuse m_gaussianPic (5×5 Gaussian, already computed by
+     * edgeFilter() during xPreanalyzeQp) when AQ-edge mode ran it; otherwise compute
+     * a 3×3 box blur inline. */
+    const pixel *blurSrc;
+    if (m_param->rc.aqMode == X265_AQ_EDGE)
+    {
+        blurSrc = curFrame->m_gaussianPic
+                + curFrame->m_fencPic->m_lumaMarginY * stride
+                + curFrame->m_fencPic->m_lumaMarginX;
+    }
+    else
+    {
+        /* Lazy-allocate once per encode; stride*height is constant for a given source */
+        if (!m_noiseBlurBuf)
+        {
+            m_noiseBlurBuf = X265_MALLOC(pixel, stride * height);
+            if (!m_noiseBlurBuf) return -65536;
+        }
+        memcpy(m_noiseBlurBuf, src, stride * height * sizeof(pixel));
+        gaussianBlur5x5(m_noiseBlurBuf, src, stride, height, width);
+        blurSrc = m_noiseBlurBuf;
+    }
+
+    /* Gradient magnitudes via computeEdge — pass NULL edgePic, receive raw float magnitudes
+     * (cast to int32_t) in gradMag for the adaptive threshold step.
+     * Lazy-allocate once per encode; stride*height is constant for a given source. */
+    if (!m_gradMagBuf)
+    {
+        m_gradMagBuf = X265_MALLOC(int32_t, stride * height);
+        if (!m_gradMagBuf) return -65536;
+    }
+    int32_t* gradMag = m_gradMagBuf;
+    memset(gradMag, 0, stride * height * sizeof(int32_t));
+
+    computeEdge(NULL, blurSrc, NULL, stride, height, width, false, (pixel)EDGE_THRESHOLD, gradMag);
+
+    /* Find peak magnitude then apply adaptive threshold at 15% of peak.
+     * Sits between Canny's low (10%) and high (30%) thresholds. */
+    int32_t maxMag = 1; /* seed at 1 to avoid zero-divide on a fully flat frame */
+    for (int i = 1; i < height - 1; ++i)
+        for (int j = 1; j < width - 1; ++j)
+        {
+            int32_t m = gradMag[i * (int)stride + j];
+            if (m > maxMag) maxMag = m;
+        }
+    int32_t threshold = maxMag * 15 / 100;
+
+    int64_t sum = 0, num = 0;
+    for (int i = 1; i < height - 1; ++i)
+        for (int j = 1; j < width - 1; ++j)
+        {
+            if (gradMag[i * (int)stride + j] >= threshold) continue;
+            int k = i * (int)stride + j;
+            /* Weighted Laplacian: centre x4, 4-neighbours x-2, diagonals x+1 */
+            int v = 4 * src[k]
+                  - 2 * (src[k-1] + src[k+1] + src[k-(int)stride] + src[k+(int)stride])
+                  +     (src[k-(int)stride-1] + src[k-(int)stride+1]
+                        + src[k+(int)stride-1] + src[k+(int)stride+1]);
+            sum += abs(v); ++num;
+        }
+    if (num < 16) return -65536;
+    return (int32_t)((sum * 82137) / (6 * num * (1 << (X265_DEPTH - 8))));
+}
+
+Lookahead::Lookahead(x265_param *param, ThreadPool* pool, SPS* sps)
 {
     m_param = param;
     m_pool  = pool;
+    m_sps = sps;
 
+    m_numPools = 0;
     m_lastNonB = NULL;
     m_isSceneTransition = false;
-    m_scratch  = NULL;
-    m_tld      = NULL;
+    m_scratch        = NULL;
+#if X265_ENABLE_COOPSLICE_FALSE_SHARING_REDUCTION
+    m_coopSlices     = NULL;
+#endif
+    m_tld            = NULL;
+    m_noiseBlurBuf   = NULL;
+    m_gradMagBuf     = NULL;
+    m_filterThisGOP  = false;
+    m_lastMcstfAnchorPoc = -MCSTF_MIN_ANCHOR_GAP;
     m_filled   = false;
     m_outputSignalRequired = false;
     m_isActive = true;
@@ -992,12 +1086,17 @@ Lookahead::Lookahead(x265_param *param, ThreadPool* pool)
     m_fadeCount = 0;
     m_fadeStart = -1;
     m_origPicBuf = 0;
+    m_metld = NULL;
+
+    m_codedPicCount = 0;
+    m_cpbDelay = 0;
 
     /* Allow the strength to be adjusted via qcompress, since the two concepts
      * are very similar. */
     m_cuTreeStrength = (m_param->rc.hevcAq ? 6.0 : 5.0) * (1.0 - m_param->rc.qCompress);
 
     m_lastKeyframe = -m_param->keyframeMax;
+    m_lastKeyframeNum = -m_param->keyframeMax;
     m_sliceTypeBusy = false;
     m_fullQueueSize = X265_MAX(1, m_param->lookaheadDepth);
     m_bAdaptiveQuant = m_param->rc.aqMode ||
@@ -1021,6 +1120,14 @@ Lookahead::Lookahead(x265_param *param, ThreadPool* pool)
      * the thread pool is small we disable this feature after the initial burst
      * of work */
     m_bBatchFrameCosts = m_bBatchMotionSearch;
+
+    /* MCSTF motion search is independent of --b-adapt: it reuses the batched
+     * CostEstimateGroup plumbing but is functionally decoupled from the frame
+     * cost DP. finishBatch() runs serially on the lookahead thread when no pool
+     * is present, so this needs neither a pool nor trellis b-adapt. Unlike
+     * m_bBatchMotionSearch it must NOT self-disable on small pools (MCSTF has no
+     * lazy fallback), so keep it a simple enable flag. */
+    m_bMcstfMotionSearch = m_param->bEnableTemporalFilter;
 
     if (m_param->lookaheadSlices && !m_pool)
     {
@@ -1055,9 +1162,15 @@ Lookahead::Lookahead(x265_param *param, ThreadPool* pool)
 #if DETAILED_CU_STATS
     m_slicetypeDecideElapsedTime = 0;
     m_preLookaheadElapsedTime = 0;
+    m_framecostElapsedTime = 0;
+    m_temporalFilterElapsedTime = 0;
     m_countSlicetypeDecide = 0;
     m_countPreLookahead = 0;
+    m_countFramecosts = 0;
+    m_countTemporalFilter = 0;
 #endif
+
+    memset(m_frameVariance, 0, sizeof(m_frameVariance));
 
     m_accHistDiffRunningAvgCb = X265_MALLOC(uint32_t*, NUMBER_OF_SEGMENTS_IN_WIDTH * sizeof(uint32_t*));
     m_accHistDiffRunningAvgCb[0] = X265_MALLOC(uint32_t, NUMBER_OF_SEGMENTS_IN_WIDTH * NUMBER_OF_SEGMENTS_IN_HEIGHT);
@@ -1104,17 +1217,17 @@ Lookahead::Lookahead(x265_param *param, ThreadPool* pool)
 }
 
 #if DETAILED_CU_STATS
-void Lookahead::getWorkerStats(int64_t& batchElapsedTime, uint64_t& batchCount, int64_t& coopSliceElapsedTime, uint64_t& coopSliceCount)
+void Lookahead::getWorkerStats(int64_t& framecostBatchElapsedTime, int64_t& coopSliceElapsedTime, int64_t& mcstfBatchElapsedTime)
 {
-    batchElapsedTime = coopSliceElapsedTime = 0;
-    coopSliceCount = batchCount = 0;
+    framecostBatchElapsedTime = 0;
+    coopSliceElapsedTime = 0;
+    mcstfBatchElapsedTime = 0;
     int tldCount = m_pool ? m_pool->m_numWorkers : 1;
     for (int i = 0; i < tldCount; i++)
     {
-        batchElapsedTime += m_tld[i].batchElapsedTime;
+        framecostBatchElapsedTime += m_tld[i].framecostBatchElapsedTime;
         coopSliceElapsedTime += m_tld[i].coopSliceElapsedTime;
-        batchCount += m_tld[i].countBatches;
-        coopSliceCount += m_tld[i].countCoopSlices;
+        mcstfBatchElapsedTime += m_tld[i].mcstfBatchElapsedTime;
     }
 }
 #endif
@@ -1126,6 +1239,18 @@ bool Lookahead::create()
     for (int i = 0; i < numTLD; i++)
         m_tld[i].init(m_8x8Width, m_8x8Height, m_8x8Blocks);
     m_scratch = X265_MALLOC(int, m_tld[0].widthInCU);
+
+#if X265_ENABLE_COOPSLICE_FALSE_SHARING_REDUCTION
+    if (m_numCoopSlices > 1)
+    {
+        X265_CHECK(m_numCoopSlices <= CostEstimateGroup::MAX_COOP_SLICES, "too many cooperative slices\n");
+        m_coopSlices = X265_MALLOC(CoopSlice, m_numCoopSlices);
+        if (!m_coopSlices)
+        {
+            return false;
+        }
+    }
+#endif
 
     if (m_param->bEnableTemporalFilter)
     {
@@ -1184,7 +1309,12 @@ void Lookahead::destroy()
     X265_FREE(m_accHistDiffRunningAvgCr);
     X265_FREE(m_accHistDiffRunningAvg[0]);
     X265_FREE(m_accHistDiffRunningAvg);
+    X265_FREE(m_noiseBlurBuf);
+    X265_FREE(m_gradMagBuf);
     X265_FREE(m_scratch);
+#if X265_ENABLE_COOPSLICE_FALSE_SHARING_REDUCTION
+    X265_FREE(m_coopSlices);
+#endif
     delete [] m_tld;
     if (m_param->lookaheadThreads > 0)
         delete [] m_pool;
@@ -1254,7 +1384,9 @@ void Lookahead::checkLookaheadQueue(int &frameCnt)
 void Lookahead::flush()
 {
     /* force slicetypeDecide to run until the input queue is empty */
+    m_inputLock.acquire();
     m_fullQueueSize = 1;
+    m_inputLock.release();
     m_filled = true;
 }
 
@@ -1272,13 +1404,16 @@ void Lookahead::findJob(int /*workerThreadID*/)
     if (m_inputQueue.size() >= m_fullQueueSize && !m_sliceTypeBusy && m_isActive)
         doDecide = m_sliceTypeBusy = true;
     else
-        doDecide = m_helpWanted = false;
+    {
+        m_helpWanted = false;
+        doDecide = false;
+    }
     m_inputLock.release();
 
     if (!doDecide)
         return;
 
-    ProfileLookaheadTime(m_slicetypeDecideElapsedTime, m_countSlicetypeDecide);
+    ProfileLookaheadTimeCount(m_slicetypeDecideElapsedTime, m_countSlicetypeDecide);
     ProfileScopeEvent(slicetypeDecideEV);
 
     slicetypeDecide();
@@ -1323,7 +1458,9 @@ Frame* Lookahead::getDecidedPicture()
         if (wait)
             m_outputSignal.wait();
 
+        m_outputLock.acquire();
         out = m_outputQueue.popFront();
+        m_outputLock.release();
         if (out)
             m_inputCount--;
         return out;
@@ -1433,9 +1570,10 @@ void Lookahead::getEstimatedPictureCost(Frame *curFrame)
                             int32_t intraCuCost = curFrame->m_lowres.intraCost[lowresCuIdx];
                             curFrame->m_lowres.intraCost[lowresCuIdx] = (intraCuCost * x265_exp2fix8(qpOffset) + 128) >> 8;
                         }
-                        if (curFrame->m_param->bIntraRefresh && slice->m_sliceType == X265_TYPE_P)
-                            for (uint32_t x = curFrame->m_encData->m_pir.pirStartCol; x <= curFrame->m_encData->m_pir.pirEndCol; x++)
-                                diff += curFrame->m_lowres.intraCost[lowresCuIdx] - lowresCuCost;
+                        if (curFrame->m_param->bIntraRefresh && slice->m_sliceType == P_SLICE &&
+                            lowresCol >= curFrame->m_encData->m_pir.pirStartCol * scale &&
+                            lowresCol < curFrame->m_encData->m_pir.pirEndCol * scale)
+                            diff += curFrame->m_lowres.intraCost[lowresCuIdx] - lowresCuCost;
                         curFrame->m_lowres.lowresCostForRc[lowresCuIdx] = lowresCuCost;
                         sum += lowresCuCost;
                         intraSum += curFrame->m_lowres.intraCost[lowresCuIdx];
@@ -1745,10 +1883,9 @@ void PreLookaheadGroup::processTasks(int workerThreadID)
     while (m_jobAcquired < m_jobTotal)
     {
         Frame* preFrame = m_preframes[m_jobAcquired++];
-        ProfileLookaheadTime(m_lookahead.m_preLookaheadElapsedTime, m_lookahead.m_countPreLookahead);
         ProfileScopeEvent(prelookahead);
         m_lock.release();
-        preFrame->m_lowres.init(preFrame->m_fencPic, preFrame->m_poc);
+        preFrame->m_lowres.init(preFrame->m_fencPic, preFrame->m_poc, m_lookahead.m_param->bEnableTemporalFilter);
         if (m_lookahead.m_bAdaptiveQuant)
             tld.calcAdaptiveQuantFrame(preFrame, m_lookahead.m_param);
 
@@ -1764,9 +1901,10 @@ void PreLookaheadGroup::processTasks(int workerThreadID)
 }
 
 
+/* B-ref placement of the temporal sub-layer mini-GOPs (--temporal-layers > 2) */
 void Lookahead::placeBref(Frame** frames, int start, int end, int num, int *brefs)
 {
-    int avg = (start + end) / 2;
+    int avg = brefMidIdx(start, end);
     if (m_param->bEnableTemporalSubLayers < 2)
     {
         (*frames[avg]).m_lowres.sliceType = X265_TYPE_BREF;
@@ -1785,6 +1923,75 @@ void Lookahead::placeBref(Frame** frames, int start, int end, int num, int *bref
             placeBref(frames, avg + 1, end, end - avg, brefs);
             return;
         }
+    }
+}
+
+int Lookahead::splitMiniGop(int bframes, SubGop* subGops) const
+{
+    int count = 0;
+    int leftOver = bframes + 1;
+    int listReset = 0;
+
+    for (int8_t gopId = m_gopId - 1; gopId >= 0 && leftOver > 3; gopId--)
+    {
+        const int gopLen = x265_gop_ra_length[gopId];
+        if (leftOver < gopLen)
+            continue;
+        subGops[count].start = listReset;
+        subGops[count].end = listReset + gopLen - 1;
+        subGops[count].gopId = gopId;
+        count++;
+        listReset += gopLen;
+        leftOver -= gopLen;
+    }
+
+    if (leftOver > 0 && leftOver < 4)
+    {
+        subGops[count].start = listReset;
+        subGops[count].end = listReset + leftOver - 1;
+        subGops[count].gopId = -1;
+        count++;
+    }
+    return count;
+}
+
+/* Hierarchical B-ref placement: list[bframes] closes a mini-GOP of bframes B frames (list[i] is
+ * the frame at distance i + 1 from the previous anchor); the B-refs of its bPyramidPlan() */
+void Lookahead::placeHierarchicalBref(Frame** list, int bframes, int *brefs)
+{
+    BPyramidNode plan[X265_BPYRAMID_MAX_NODES];
+    const int count = bPyramidPlan(0, bframes + 1, plan);
+    for (int k = 0; k < count; k++)
+    {
+        if (plan[k].bRef)
+        {
+            list[plan[k].b - 1]->m_lowres.sliceType = X265_TYPE_BREF;
+            (*brefs)++;
+        }
+    }
+}
+
+/* Estimate the costs of the B frames between anchors frames[p0] and frames[p1] with the references
+ * they are encoded with, those of bPyramidPlan(). A planned B-ref that is not one (B-refs given by
+ * the first pass or forced by the user) leaves the B frames of its range on its anchors. Without a
+ * usable p0 (leading pictures of an IDR) the frames referencing p0 are costed from L1 only */
+void Lookahead::compCostHierarchicalBref(Lowres **frames, int p0, int p1, bool bP0Avail)
+{
+    BPyramidNode plan[X265_BPYRAMID_MAX_NODES];
+    const int count = bPyramidPlan(p0, p1, plan);
+    CostEstimateGroup estGroup(*this, frames);
+    for (int k = 0; k < count;)
+    {
+        const BPyramidNode& node = plan[k];
+        if (node.bRef && frames[node.b]->sliceType != X265_TYPE_BREF)
+        {
+            for (int b = node.p0 + 1; b < node.p1; b++)
+                estGroup.singleCost(bP0Avail || node.p0 != p0 ? node.p0 : b, node.p1, b);
+            k = node.end;
+            continue;
+        }
+        estGroup.singleCost(bPyramidRef0(node, p0, bP0Avail), node.p1, node.b);
+        k++;
     }
 }
 
@@ -1808,19 +2015,6 @@ void Lookahead::compCostBref(Lowres **frames, int start, int end, int num)
         compCostBref(frames, avg + 1, end, end - avg);
         return;
     }
-}
-
-void CostEstimateGroup::estimatelowresmotion(MotionEstimatorTLD& m_metld, Frame* curframe, int refId)
-{
-    m_metld.m_bitDepth = curframe->m_param->internalBitDepth;
-    TemporalFilterRefPicInfo* ref = &curframe->m_mcstfRefList[refId];
-
-    m_metld.motionEstimationLuma(m_metld, ref->mvs0, ref->mvsStride0, curframe->m_lowres.lowerResPlane[0], (int)(curframe->m_lowres.lumaStride / 2), (curframe->m_lowres.lines / 2), (curframe->m_lowres.width / 2), ref->lowerRes, 16, curframe->m_param->searchRangeForLayer2);
-    m_metld.motionEstimationLuma(m_metld, ref->mvs1, ref->mvsStride1, curframe->m_lowres.lowresPlane[0], (int)(curframe->m_lowres.lumaStride), (curframe->m_lowres.lines), (curframe->m_lowres.width), ref->lowres, 16, curframe->m_param->searchRangeForLayer1, ref->mvs0, ref->mvsStride0, 2);
-    m_metld.motionEstimationLuma(m_metld, ref->mvs2, ref->mvsStride2, curframe->m_fencPic->m_picOrg[0], (int)curframe->m_fencPic->m_stride, curframe->m_fencPic->m_picHeight, curframe->m_fencPic->m_picWidth, ref->picBuffer->m_picOrg[0], 16, curframe->m_param->searchRangeForLayer0, ref->mvs1, ref->mvsStride1, 2);
-    m_metld.motionEstimationLumaDoubleRes(m_metld, ref->mvs, ref->mvsStride, curframe->m_fencPic, ref->picBuffer, 8, ref->mvs2, ref->mvsStride2, 1, ref->error);
-
-    curframe->m_lowres.lowresMcstfMvs[0][refId][0].x = 1;
 }
 
 inline int enqueueRefFrame(Frame* iterFrame, Frame* curFrame, bool isPreFiltered, int16_t i)
@@ -1874,25 +2068,9 @@ bool Lookahead::generatemcstf(Frame * frameEnc, PicList refPic, int poclast)
                 for (int j = 0; j < (2 * frameEnc->m_mcstf->m_range); j++)
                 {
                     if (iterPOC < 0)
-                         continue;
+                        continue;
                     if (iterPOC >= poclast)
-                         {
-
-                    TemporalFilter * mcstf = frameEnc->m_mcstf;
-                    while (mcstf->m_numRef)
-                    {
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].mvs0, 0, sizeof(MV) * ((mcstf->m_sourceWidth / 16) * (mcstf->m_sourceHeight / 16)));
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].mvs1, 0, sizeof(MV) * ((mcstf->m_sourceWidth / 16) * (mcstf->m_sourceHeight / 16)));
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].mvs2, 0, sizeof(MV) * ((mcstf->m_sourceWidth / 16) * (mcstf->m_sourceHeight / 16)));
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].mvs, 0, sizeof(MV) * ((mcstf->m_sourceWidth / 4) * (mcstf->m_sourceHeight / 4)));
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].noise, 0, sizeof(int) * ((mcstf->m_sourceWidth / 4) * (mcstf->m_sourceHeight / 4)));
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].error, 0, sizeof(int) * ((mcstf->m_sourceWidth / 4) * (mcstf->m_sourceHeight / 4)));
-
-                        mcstf->m_numRef--;
-                    }
-
-                    break;
-                    }
+                        break;
                     Frame * iterFrame = refPic.getPOCMCSTF(iterPOC);
                     if (iterFrame->m_poc == iterPOC)
                     {
@@ -1910,12 +2088,32 @@ bool Lookahead::generatemcstf(Frame * frameEnc, PicList refPic, int poclast)
     return true;
 }
 
+/* Pushes the B frames list[0..bframes-1] of a mini-GOP in the coding order of bPyramidPlan() and
+ * stores the pyramid layer of each frame. The layer is used by rate control and reference selection
+ * only, the signalled TemporalId (m_tempLayer) is not touched */
+static void pushBPyramid(Frame** list, int bframes, const int64_t* pts, int& idx, int* codedFrameOrderedIndex,
+    PicList& outputQueue)
+{
+    BPyramidNode plan[X265_BPYRAMID_MAX_NODES];
+    const int count = bPyramidPlan(0, bframes + 1, plan);
+    for (int k = 0; k < count; k++)
+    {
+        Frame* f = list[plan[k].b - 1];
+        codedFrameOrderedIndex[idx] = plan[k].b - 1;
+        f->m_reorderedPts = pts[idx++];
+        f->m_bPyramidLayer = (uint8_t)plan[k].layer;
+        outputQueue.pushBack(*f);
+    }
+}
+
 /* called by API thread or worker thread with inputQueueLock acquired */
 void Lookahead::slicetypeDecide()
 {
     PreLookaheadGroup pre(*this);
     Lowres* frames[X265_LOOKAHEAD_MAX + X265_BFRAME_MAX + 4];
     Frame*  list[X265_BFRAME_MAX + 4];
+    Frame*  refLowres[X265_LOOKAHEAD_MAX + X265_BFRAME_MAX + 4];
+    memset(refLowres, 0, sizeof(refLowres));
     memset(frames, 0, sizeof(frames));
     memset(list, 0, sizeof(list));
     int maxSearch = X265_MIN(m_param->lookaheadDepth, X265_LOOKAHEAD_MAX);
@@ -1950,7 +2148,9 @@ void Lookahead::slicetypeDecide()
         for (j = 0; j < maxSearch; j++)
         {
             if (!curFrame) break;
+            setDurationsToLowres(curFrame);
             frames[j + 1] = &curFrame->m_lowres;
+            refLowres[j] = curFrame;
 
             if (!curFrame->m_lowresInit)
                 pre.m_preframes[pre.m_jobTotal++] = curFrame;
@@ -1964,6 +2164,7 @@ void Lookahead::slicetypeDecide()
     /* perform pre-analysis on frames which need it, using a bonded task group */
     if (pre.m_jobTotal)
     {
+        ProfileLookaheadTimeCount(m_preLookaheadElapsedTime, m_countPreLookahead);
         if (m_pool)
             pre.tryBondPeers(*m_pool, pre.m_jobTotal);
         pre.processTasks(-1);
@@ -1981,7 +2182,7 @@ void Lookahead::slicetypeDecide()
         {
             if (m_frameVariance[k]  == -1)
                 break;
-            if((k > 0 && m_frameVariance[k] >= m_frameVariance[k - 1]) || 
+            if((k > 0 && m_frameVariance[k] >= m_frameVariance[k - 1]) ||
                 (k == 0 && m_frameVariance[k] >= m_frameVariance[length - 1]))
             {
                 m_isFadeIn = true;
@@ -2023,6 +2224,12 @@ void Lookahead::slicetypeDecide()
          m_param->rc.cuTree || m_param->scenecutThreshold || m_param->bHistBasedSceneCut ||
          (m_param->lookaheadDepth && m_param->rc.vbvBufferSize)))
     {
+        /* post-poned because the lowres struct gets overwritten by the prelookahead */
+        for (int j = 0; j < maxSearch && refLowres[j]; j++)
+        {
+            setDurationsToLowres(refLowres[j]);
+        }
+
         if (!m_param->rc.bStatRead)
             slicetypeAnalyse(frames, false);
         bool bIsVbv = m_param->rc.vbvBufferSize > 0 && m_param->rc.vbvMaxBitrate > 0;
@@ -2046,27 +2253,41 @@ void Lookahead::slicetypeDecide()
         for (bframes = 0, brefs = 0;; bframes++)
         {
             Lowres& frm = list[bframes]->m_lowres;
+            /* frame timing. duration must be accounted for else a keyframe limit could be overshoot
+             * during the display of the said frame. */
+            int64_t displayPicCount = (int64_t)list[bframes]->m_displayPicCount;
+            int64_t durationPicCount = (int64_t)list[bframes]->m_duration;
+            int64_t keyintTicksDelta = displayPicCount - m_lastKeyframe + durationPicCount;
 
             if (frm.sliceTypeReq != X265_TYPE_AUTO && frm.sliceTypeReq != frm.sliceType)
                 frm.sliceType = frm.sliceTypeReq;
-            if (frm.sliceType == X265_TYPE_BREF && !m_param->bBPyramid && brefs == m_param->bBPyramid)
+            /* the B-refs of a second pass with --b-pyramid 2 are the pyramid of the first one */
+            if (!m_param->rc.bStatRead || m_param->bBPyramid != X265_B_PYRAMID_HIERARCHICAL)
             {
-                frm.sliceType = X265_TYPE_B;
-                x265_log(m_param, X265_LOG_WARNING, "B-ref at frame %d incompatible with B-pyramid\n",
-                    frm.frameNum);
-            }
+                if (frm.sliceType == X265_TYPE_BREF && !m_param->bBPyramid && brefs == m_param->bBPyramid)
+                {
+                    frm.sliceType = X265_TYPE_B;
+                    x265_log(m_param, X265_LOG_WARNING, "B-ref at frame %d incompatible with B-pyramid\n",
+                        frm.frameNum);
+                }
 
-            /* pyramid with multiple B-refs needs a big enough dpb that the preceding P-frame stays available.
-             * smaller dpb could be supported by smart enough use of mmco, but it's easier just to forbid it. */
-            else if (frm.sliceType == X265_TYPE_BREF && m_param->bBPyramid && brefs &&
-                m_param->maxNumReferences <= (brefs + 3))
-            {
-                frm.sliceType = X265_TYPE_B;
-                x265_log(m_param, X265_LOG_WARNING, "B-ref at frame %d incompatible with B-pyramid and %d reference frames\n",
-                    frm.sliceType, m_param->maxNumReferences);
+                /* pyramid with multiple B-refs needs a big enough dpb that the preceding P-frame stays available.
+                 * smaller dpb could be supported by smart enough use of mmco, but it's easier just to forbid it. */
+                else if (frm.sliceType == X265_TYPE_BREF && m_param->bBPyramid && brefs &&
+                    m_param->maxNumReferences <= (brefs + 3))
+                {
+                    frm.sliceType = X265_TYPE_B;
+                    x265_log(m_param, X265_LOG_WARNING, "B-ref at frame %d incompatible with B-pyramid and %d reference frames\n",
+                        frm.frameNum, m_param->maxNumReferences);
+                }
             }
-            if (((!m_param->bIntraRefresh || frm.frameNum == 0) && frm.frameNum - m_lastKeyframe >= m_param->keyframeMax &&
-                (!m_extendGopBoundary || frm.frameNum - m_lastKeyframe >= m_param->keyframeMax + m_param->gopLookahead)) ||
+            /* m_extendGopBoundary is only computed by slicetypeAnalyse(), which a 2nd pass skips.
+             * In a 2nd pass the slice type comes from the 1st pass stats, which already applied
+             * --gop-lookahead, so allow the same extended interval instead of forcing a keyframe. */
+            bool bExtendGop = m_extendGopBoundary ||
+                (m_param->rc.bStatRead && m_param->gopLookahead && frm.sliceType != X265_TYPE_AUTO);
+            if (((!m_param->bIntraRefresh || frm.frameNum == 0) && keyintTicksDelta > m_param->keyframeMax &&
+                (!bExtendGop || keyintTicksDelta > m_param->keyframeMax + m_param->gopLookahead)) ||
                 (frm.frameNum == (m_param->chunkStart - 1)) || (frm.frameNum == m_param->chunkEnd))
             {
                 if (frm.sliceType == X265_TYPE_AUTO || frm.sliceType == X265_TYPE_I)
@@ -2094,12 +2315,19 @@ void Lookahead::slicetypeDecide()
                         frm.sliceType = X265_TYPE_IDR;
                 }
             }
-            if ((frm.sliceType == X265_TYPE_I && frm.frameNum - m_lastKeyframe >= m_param->keyframeMin) || (frm.frameNum == (m_param->chunkStart - 1)) || (frm.frameNum == m_param->chunkEnd))
+            if ((frm.sliceType == X265_TYPE_I && keyintTicksDelta > m_param->keyframeMin) || (frm.frameNum == (m_param->chunkStart - 1)) || (frm.frameNum == m_param->chunkEnd))
             {
                 if (m_param->bOpenGOP)
                 {
-                    m_lastKeyframe = frm.frameNum;
+                    m_lastKeyframe = displayPicCount;
+                    m_lastKeyframeNum = frm.frameNum;
                     frm.bKeyframe = true;
+                    /* remove RASLs, BD gop length constraints both coding and display counts */
+                    if (m_param->uhdBluray)
+                    {
+                        m_lastKeyframe -= (displayPicCount - list[0]->m_displayPicCount);
+                        m_lastKeyframeNum -= bframes;
+                    }
                 }
                 else
                     frm.sliceType = X265_TYPE_IDR;
@@ -2113,7 +2341,8 @@ void Lookahead::slicetypeDecide()
             if (frm.sliceType == X265_TYPE_IDR)
             {
                 /* Closed GOP */
-                m_lastKeyframe = frm.frameNum;
+                m_lastKeyframe = displayPicCount;
+                m_lastKeyframeNum = frm.frameNum;
                 frm.bKeyframe = true;
                 int zoneRadl = 0;
                 if (m_param->bResetZoneConfig)
@@ -2157,27 +2386,101 @@ void Lookahead::slicetypeDecide()
         for (bframes = 0, brefs = 0;; bframes++)
         {
             Lowres& frm = list[bframes]->m_lowres;
+            int64_t keyintTicksDelta = (int64_t)list[bframes]->m_displayPicCount - m_lastKeyframe + list[bframes]->m_duration;
+
             if (frm.sliceType == X265_TYPE_BREF)
                 brefs++;
-            if ((IS_X265_TYPE_I(frm.sliceType) && frm.frameNum - m_lastKeyframe >= m_param->keyframeMin)
+            if ((IS_X265_TYPE_I(frm.sliceType) && keyintTicksDelta > m_param->keyframeMin)
                 || (frm.frameNum == (m_param->chunkStart - 1)) || (frm.frameNum == m_param->chunkEnd))
             {
-                m_lastKeyframe = frm.frameNum;
+                m_lastKeyframe = list[bframes]->m_displayPicCount;
+                m_lastKeyframeNum = frm.frameNum;
                 frm.bKeyframe = true;
+                /* remove RASLs, BD gop length constraints both coding and display counts */
+                if (m_param->uhdBluray && m_param->bOpenGOP)
+                {
+                    m_lastKeyframe -= (list[bframes]->m_displayPicCount - list[0]->m_displayPicCount);
+                    m_lastKeyframeNum -= bframes;
+                }
             }
             if (!IS_X265_TYPE_B(frm.sliceType))
                 break;
         }
     }
 
-    if (m_bBatchMotionSearch && m_param->bEnableTemporalFilter)
+    if (m_bMcstfMotionSearch)
     {
-        /* pre-calculate all motion searches, using many worker threads */
-        CostEstimateGroup estGroup(*this, frames);
+        m_inputLock.acquire();
         Frame* frameEnc = m_inputQueue.first();
+        SubGop subGops[MAX_SUB_GOPS];
+        const bool bSplit = m_param->bEnableTemporalSubLayers > 2 && bframes < m_param->bframes;
+        int numSubGops = bSplit ? splitMiniGop(bframes, subGops) : 0;
+        if (!numSubGops)
+        {
+            numSubGops = 1;
+            subGops[0].start = 0;
+            subGops[0].end = bframes;
+            subGops[0].gopId = -1;
+        }
+        /* B-refs already present come from the encoder's own earlier placement when the slice
+         * types were loaded (analysis-load, multi-pass stats), so filter the same mid B-ref */
+        const bool bTypesLoaded = strlen(m_param->analysisLoad) || m_param->rc.bStatRead;
+        const bool bPlaceBref = m_param->bBPyramid && (bSplit || !brefs || bTypesLoaded);
+        int subGop = 0;
         for (int b = 0; b < m_inputQueue.size(); b++)
         {
-            if (m_param->bEnableTemporalFilter && isFilterThisframe(frameEnc->m_mcstf->m_sliceTypeConfig, frameEnc->m_lowres.sliceType))
+            /* Noise gate: re-evaluate at every GOP boundary (IDR/I/scenecut).
+             * m_filterThisGOP persists across batches so B/P frames that arrive
+             * before the next I-frame inherit the previous GOP's decision.
+             * When selective-mcstf is off, always filter (preserve prior behavior). */
+            if (m_param->bSelectiveMCSTF)
+            {
+                if (b <= bframes &&
+                    (frameEnc->m_lowres.sliceType == X265_TYPE_IDR ||
+                     frameEnc->m_lowres.sliceType == X265_TYPE_I   ||
+                     frameEnc->m_lowres.bScenecut))
+                {
+                    int32_t score = estimateNoise(frameEnc);
+                    frameEnc->m_lowres.noiseScore = score;
+                    m_filterThisGOP = (score >= NOISE_THRESHOLD);
+                }
+            }
+            else
+            {
+                m_filterThisGOP = true;
+            }
+            /* Stamp the per-frame flag so frameencoder reads a race-free value */
+            frameEnc->m_lowres.filterThisGOP = m_filterThisGOP;
+
+            /* Only frames of the current mini-GOP (b <= bframes) have a final slice type.
+             * Frames beyond it are decided when their own mini-GOP is dispatched. */
+            if (b <= bframes)
+            {
+                while (subGop < numSubGops - 1 && b > subGops[subGop].end)
+                    subGop++;
+                const int start  = subGops[subGop].start;
+                const int end    = subGops[subGop].end;
+                const int gopLen = end - start + 1;   /* B-frames + the anchor that ends this mini-GOP */
+
+                const bool isIFrame = IS_X265_TYPE_I(frameEnc->m_lowres.sliceType);
+                /* P anchor: needs MCSTF_MIN_ANCHOR_GAP since the last filtered anchor.
+                 * poc == m_lastMcstfAnchorPoc keeps the decision stable if this frame is revisited. */
+                const bool isAnchor = (b == end) && !isIFrame &&
+                    (frameEnc->m_poc - m_lastMcstfAnchorPoc >= MCSTF_MIN_ANCHOR_GAP ||
+                     frameEnc->m_poc == m_lastMcstfAnchorPoc);
+                /* top B-ref of a long mini-GOP; does not count towards the anchor spacing */
+                const int midBrefIdx = !bSplit && m_param->bBPyramid == X265_B_PYRAMID_HIERARCHICAL
+                                     ? hierBrefTopIdx(start, end) : brefMidIdx(start, end);
+                const bool isMidBref = bPlaceBref && (gopLen > MCSTF_MIN_BREF_GOP_LEN) && (b == midBrefIdx);
+
+                frameEnc->m_lowres.bApplyFilter = frameEnc->m_lowres.filterThisGOP && (isIFrame || isAnchor || isMidBref);
+                if (frameEnc->m_lowres.bApplyFilter && (isIFrame || isAnchor))
+                    m_lastMcstfAnchorPoc = frameEnc->m_poc;
+            }
+
+            /* Dispatch only frames of the current mini-GOP: bApplyFilter of any later frame is not decided yet
+             * and may be stale from a previous use of the same Frame object. */
+            if (b <= bframes && frameEnc->m_lowres.bApplyFilter && frameEnc->m_mcstf->m_numRef == 0)
             {
                 if (!generatemcstf(frameEnc, m_origPicBuf->m_mcstfPicList, m_inputQueue.last()->m_poc))
                 {
@@ -2185,49 +2488,54 @@ void Lookahead::slicetypeDecide()
                     fflush(stderr);
                 }
 
-                for (int j = 1; j <= frameEnc->m_mcstf->m_numRef; j++)
+                ProfileLookaheadTimeCount(m_temporalFilterElapsedTime, m_countTemporalFilter);
+
+                const int rowSize          = PARALLEL_ME_ROWSIZE;
+                const int origHeight       = frameEnc->m_fencPic->m_picHeight;
+                const int levelHeight[4]   = {origHeight >> 2, origHeight >> 1, origHeight, origHeight};
+                for(int i = 0; i < MOTION_ESTIMATION_LEVELS; i++)
                 {
-                    TemporalFilterRefPicInfo* ref = &frameEnc->m_mcstfRefList[j - 1];
-                    int i = ref->poc;
+                    const int numBlockRows = (levelHeight[i] + rowSize - 1) / rowSize;
+                    CostEstimateGroup estGroup(*this, frames);
 
-                    /* Skip search if already done */
-                    if (frames[b + 1]->lowresMcstfMvs[0][j - 1][0].x != 0x7FFF)
-                        continue;
+                    for (int j = 1; j <= frameEnc->m_mcstf->m_numRef; j++)
+                    {
+                        const TemporalFilterRefPicInfo* ref = &frameEnc->m_mcstfRefList[j - 1];
+                        int refpoc = ref->poc;
 
-                    estGroup.add(j - 1, i, frameEnc->m_poc);
+                        for (int row = 0; row < numBlockRows; row++)
+                                estGroup.addRow(j - 1, refpoc, frameEnc->m_poc, row, i, frameEnc);
+                    }
+                    estGroup.finishBatch();
                 }
             }
             frameEnc = frameEnc->m_next;
         }
-
-        /* auto-disable after the first batch if pool is small */
-        m_bBatchMotionSearch &= m_pool->m_numWorkers >= 4;
-        estGroup.finishBatch();
+        m_inputLock.release();
     }
 
     if (m_param->bEnableTemporalSubLayers > 2)
     {
+        int codedFrameOrderedIndex[X265_BFRAME_MAX+1];
+        int codedCount = 0; /* running index into codedFrameOrderedIndex across all (sub) mini-GOPs */
+
         //Split the partial mini GOP into sub mini GOPs when temporal sub layers are enabled
         if (bframes < m_param->bframes)
         {
-            int leftOver = bframes + 1;
-            int8_t gopId = m_gopId - 1;
-            int gopLen = x265_gop_ra_length[gopId];
-            int listReset = 0;
+            SubGop subGops[MAX_SUB_GOPS];
+            const int numSubGops = splitMiniGop(bframes, subGops);
 
             m_outputLock.acquire();
 
-            while ((gopId >= 0) && (leftOver > 3))
+            for (int s = 0; s < numSubGops; s++)
             {
-                if (leftOver < gopLen)
+                const int listReset  = subGops[s].start;
+                const int newbFrames = subGops[s].end;
+                const int8_t gopId   = subGops[s].gopId;
+                const int gopLen     = newbFrames - listReset + 1;
+
+                if (gopId >= 0)
                 {
-                    gopId = gopId - 1;
-                    gopLen = x265_gop_ra_length[gopId];
-                    continue;
-                }
-                else
-                {
-                    int newbFrames = listReset + gopLen - 1;
                     //Re-assign GOP
                     list[newbFrames]->m_lowres.sliceType = IS_X265_TYPE_I(list[newbFrames]->m_lowres.sliceType) ? list[newbFrames]->m_lowres.sliceType : X265_TYPE_P;
                     if (newbFrames)
@@ -2278,10 +2586,11 @@ void Lookahead::slicetypeDecide()
 
                     int idx = 0;
                     /* add non-B to output queue */
+                    codedFrameOrderedIndex[codedCount++] = newbFrames;
                     list[newbFrames]->m_reorderedPts = pts[idx++];
                     list[newbFrames]->m_gopOffset = 0;
                     list[newbFrames]->m_gopId = gopId;
-                    list[newbFrames]->m_tempLayer = x265_gop_ra[gopId][0].layer;
+                    list[newbFrames]->m_bPyramidLayer = list[newbFrames]->m_tempLayer = x265_gop_ra[gopId][0].layer;
                     m_outputQueue.pushBack(*list[newbFrames]);
 
                     /* add B frames to output queue */
@@ -2293,105 +2602,100 @@ void Lookahead::slicetypeDecide()
                             continue;
 
                         // Assign gop offset and temporal layer of frames
+                        codedFrameOrderedIndex[codedCount++] = offset;
                         list[offset]->m_gopOffset = j;
-                        list[bframes]->m_gopId = gopId;
-                        list[offset]->m_tempLayer = x265_gop_ra[gopId][j++].layer;
-
+                        list[offset]->m_gopId = gopId;
+                        list[offset]->m_bPyramidLayer = list[offset]->m_tempLayer = x265_gop_ra[gopId][j++].layer;
                         list[offset]->m_reorderedPts = pts[idx++];
                         m_outputQueue.pushBack(*list[offset]);
                         i++;
                     }
-
-                    listReset += gopLen;
-                    leftOver = leftOver - gopLen;
-                    gopId -= 1;
-                    gopLen = (gopId >= 0) ? x265_gop_ra_length[gopId] : 0;
                 }
-            }
-
-            if (leftOver > 0 && leftOver < 4)
-            {
-                int64_t pts[X265_BFRAME_MAX + 1];
-                int idx = 0;
-
-                int newbFrames = listReset + leftOver - 1;
-                list[newbFrames]->m_lowres.sliceType = IS_X265_TYPE_I(list[newbFrames]->m_lowres.sliceType) ? list[newbFrames]->m_lowres.sliceType : X265_TYPE_P;
-                if (newbFrames)
-                        list[newbFrames - 1]->m_lowres.bLastMiniGopBFrame = true;
-                list[newbFrames]->m_lowres.leadingBframes = newbFrames;
-                m_lastNonB = &list[newbFrames]->m_lowres;
-
-                /* insert a bref into the sequence */
-                if (m_param->bBPyramid && (newbFrames- listReset) > 1)
-                    placeBref(list, listReset, newbFrames, newbFrames + 1, &brefs);
-
-                if (m_param->rc.rateControlMode != X265_RC_CQP)
+                else
                 {
-                    int p0, p1, b;
-                    /* For zero latency tuning, calculate frame cost to be used later in RC */
-                    if (!maxSearch)
+                    int64_t pts[X265_BFRAME_MAX + 1];
+                    int idx = 0;
+
+                    list[newbFrames]->m_lowres.sliceType = IS_X265_TYPE_I(list[newbFrames]->m_lowres.sliceType) ? list[newbFrames]->m_lowres.sliceType : X265_TYPE_P;
+                    if (newbFrames)
+                        list[newbFrames - 1]->m_lowres.bLastMiniGopBFrame = true;
+                    list[newbFrames]->m_lowres.leadingBframes = newbFrames;
+                    m_lastNonB = &list[newbFrames]->m_lowres;
+
+                    /* insert a bref into the sequence */
+                    if (m_param->bBPyramid && (newbFrames - listReset) > 1)
+                        placeBref(list, listReset, newbFrames, newbFrames + 1, &brefs);
+
+                    if (m_param->rc.rateControlMode != X265_RC_CQP)
                     {
-                        for (int i = listReset; i <= newbFrames; i++)
-                            frames[i + 1] = &list[listReset + i]->m_lowres;
-                    }
+                        int p0, p1, b;
+                        /* For zero latency tuning, calculate frame cost to be used later in RC */
+                        if (!maxSearch)
+                        {
+                            for (int i = listReset; i <= newbFrames; i++)
+                                frames[i + 1] = &list[listReset + i]->m_lowres;
+                        }
 
                         /* estimate new non-B cost */
-                    p1 = b = newbFrames + 1;
-                    p0 = (IS_X265_TYPE_I(frames[newbFrames + 1]->sliceType)) ? b : listReset;
+                        p1 = b = newbFrames + 1;
+                        p0 = (IS_X265_TYPE_I(frames[newbFrames + 1]->sliceType)) ? b : listReset;
 
-                    CostEstimateGroup estGroup(*this, frames);
+                        CostEstimateGroup estGroup(*this, frames);
 
-                    estGroup.singleCost(p0, p1, b);
+                        estGroup.singleCost(p0, p1, b);
 
-                    if (newbFrames)
-                        compCostBref(frames, listReset, newbFrames, newbFrames + 1);
-                }
+                        if (newbFrames)
+                            compCostBref(frames, listReset, newbFrames, newbFrames + 1);
+                    }
 
-                m_inputLock.acquire();
-                /* dequeue all frames from inputQueue that are about to be enqueued
-                 * in the output queue. The order is important because Frame can
-                 * only be in one list at a time */
-                for (int i = 0; i < leftOver; i++)
-                {
-                    Frame *curFrame;
-                    curFrame = m_inputQueue.popFront();
-                    pts[i] = curFrame->m_pts;
-                    maxSearch--;
-                }
-                m_inputLock.release();
+                    m_inputLock.acquire();
+                    /* dequeue all frames from inputQueue that are about to be enqueued
+                     * in the output queue. The order is important because Frame can
+                     * only be in one list at a time */
+                    for (int i = 0; i < gopLen; i++)
+                    {
+                        const Frame* curFrame = m_inputQueue.popFront();
+                        pts[i] = curFrame->m_pts;
+                        maxSearch--;
+                    }
+                    m_inputLock.release();
 
-                m_lastNonB = &list[newbFrames]->m_lowres;
-                list[newbFrames]->m_reorderedPts = pts[idx++];
-                list[newbFrames]->m_gopOffset = 0;
-                list[newbFrames]->m_gopId = -1;
-                list[newbFrames]->m_tempLayer = 0;
-                m_outputQueue.pushBack(*list[newbFrames]);
-                if (brefs)
-                {
+                    m_lastNonB = &list[newbFrames]->m_lowres;
+                    codedFrameOrderedIndex[codedCount++] = newbFrames;
+                    list[newbFrames]->m_reorderedPts = pts[idx++];
+                    list[newbFrames]->m_gopOffset = 0;
+                    list[newbFrames]->m_gopId = -1;
+                    list[newbFrames]->m_bPyramidLayer = list[newbFrames]->m_tempLayer = 0;
+                    m_outputQueue.pushBack(*list[newbFrames]);
+                    if (brefs)
+                    {
+                        for (int i = listReset; i < newbFrames; i++)
+                        {
+                            if (list[i]->m_lowres.sliceType == X265_TYPE_BREF)
+                            {
+                                codedFrameOrderedIndex[codedCount++] = i;
+                                list[i]->m_reorderedPts = pts[idx++];
+                                list[i]->m_gopOffset = 0;
+                                list[i]->m_gopId = -1;
+                                list[i]->m_bPyramidLayer = list[i]->m_tempLayer = 0;
+                                m_outputQueue.pushBack(*list[i]);
+                            }
+                        }
+                    }
+
+                    /* add B frames to output queue */
                     for (int i = listReset; i < newbFrames; i++)
                     {
-                        if (list[i]->m_lowres.sliceType == X265_TYPE_BREF)
+                        /* push all the B frames into output queue except B-ref, which already pushed into output queue */
+                        if (list[i]->m_lowres.sliceType != X265_TYPE_BREF)
                         {
+                            codedFrameOrderedIndex[codedCount++] = i;
                             list[i]->m_reorderedPts = pts[idx++];
                             list[i]->m_gopOffset = 0;
                             list[i]->m_gopId = -1;
-                            list[i]->m_tempLayer = 0;
+                            list[i]->m_bPyramidLayer = list[i]->m_tempLayer = 1;
                             m_outputQueue.pushBack(*list[i]);
                         }
-                    }
-                }
-
-                /* add B frames to output queue */
-                for (int i = listReset; i < newbFrames; i++)
-                {
-                    /* push all the B frames into output queue except B-ref, which already pushed into output queue */
-                    if (list[i]->m_lowres.sliceType != X265_TYPE_BREF)
-                    {
-                        list[i]->m_reorderedPts = pts[idx++];
-                        list[i]->m_gopOffset = 0;
-                        list[i]->m_gopId = -1;
-                        list[i]->m_tempLayer = 1;
-                        m_outputQueue.pushBack(*list[i]);
                     }
                 }
             }
@@ -2449,10 +2753,11 @@ void Lookahead::slicetypeDecide()
 
             int idx = 0;
             /* add non-B to output queue */
+            codedFrameOrderedIndex[codedCount++] = bframes;
             list[bframes]->m_reorderedPts = pts[idx++];
             list[bframes]->m_gopOffset = 0;
             list[bframes]->m_gopId = m_gopId;
-            list[bframes]->m_tempLayer = x265_gop_ra[m_gopId][0].layer;
+            list[bframes]->m_bPyramidLayer = list[bframes]->m_tempLayer = x265_gop_ra[m_gopId][0].layer;
             m_outputQueue.pushBack(*list[bframes]);
 
             int i = 1, j = 1;
@@ -2465,12 +2770,24 @@ void Lookahead::slicetypeDecide()
                 // Assign gop offset and temporal layer of frames
                 list[offset]->m_gopOffset = j;
                 list[offset]->m_gopId = m_gopId;
-                list[offset]->m_tempLayer = x265_gop_ra[m_gopId][j++].layer;
+                list[offset]->m_bPyramidLayer = list[offset]->m_tempLayer = x265_gop_ra[m_gopId][j++].layer;
 
                 /* add B frames to output queue */
+                codedFrameOrderedIndex[codedCount++] = offset;
                 list[offset]->m_reorderedPts = pts[idx++];
                 m_outputQueue.pushBack(*list[offset]);
                 i++;
+            }
+        }
+
+        /* Compute HRD CpbDpb delays */
+        {
+            Frame *prevFrame = NULL;
+            X265_CHECK(codedCount == bframes + 1, "coded order covers %d of %d frames\n", codedCount, bframes + 1);
+            for (int i = 0; i < codedCount; ++i)
+            {
+                calculateDurations(list[codedFrameOrderedIndex[i]], prevFrame);
+                prevFrame = list[codedFrameOrderedIndex[i]];
             }
         }
 
@@ -2483,12 +2800,13 @@ void Lookahead::slicetypeDecide()
             int j;
             for (j = 0; j < maxSearch; j++)
             {
+                setDurationsToLowres(curFrame);
                 frames[j + 1] = &curFrame->m_lowres;
                 curFrame = curFrame->m_next;
             }
             m_inputLock.release();
-
             frames[j + 1] = NULL;
+
             if (!m_param->rc.bStatRead)
                 slicetypeAnalyse(frames, true);
             bool bIsVbv = m_param->rc.vbvBufferSize > 0 && m_param->rc.vbvMaxBitrate > 0;
@@ -2516,10 +2834,13 @@ void Lookahead::slicetypeDecide()
         list[bframes]->m_lowres.leadingBframes = bframes;
         m_lastNonB = &list[bframes]->m_lowres;
 
-        /* insert a bref into the sequence */
+        /* insert a bref into the sequence, or the B-refs of the hierarchical B-pyramid */
         if (m_param->bBPyramid && bframes > 1 && !brefs)
         {
-            placeBref(list, 0, bframes, bframes + 1, &brefs);
+            if (m_param->bBPyramid == X265_B_PYRAMID_HIERARCHICAL)
+                placeHierarchicalBref(list, bframes, &brefs);
+            else
+                placeBref(list, 0, bframes, bframes + 1, &brefs);
         }
         /* calculate the frame costs ahead of time for estimateFrameCost while we still have lowres */
         if (m_param->rc.rateControlMode != X265_RC_CQP)
@@ -2539,7 +2860,13 @@ void Lookahead::slicetypeDecide()
             CostEstimateGroup estGroup(*this, frames);
             estGroup.singleCost(p0, p1, b);
 
-            if (m_param->bEnableTemporalSubLayers > 1 && bframes)
+            if (m_param->bBPyramid == X265_B_PYRAMID_HIERARCHICAL)
+            {
+                /* B frame costs follow the B-pyramid, the same for --temporal-layers 2 and without temporal layers */
+                if (bframes)
+                    compCostHierarchicalBref(frames, 0, bframes + 1, frames[bframes + 1]->sliceType != X265_TYPE_IDR);
+            }
+            else if (m_param->bEnableTemporalSubLayers > 1 && bframes)
             {
                 compCostBref(frames, 0, bframes, bframes + 1);
             }
@@ -2578,6 +2905,7 @@ void Lookahead::slicetypeDecide()
          * in the output queue. The order is important because Frame can
          * only be in one list at a time */
         int64_t pts[X265_BFRAME_MAX + 1];
+        int codedFrameOrderedIndex[X265_BFRAME_MAX + 1];
         for (int i = 0; i <= bframes; i++)
         {
             Frame *curFrame;
@@ -2589,35 +2917,58 @@ void Lookahead::slicetypeDecide()
 
         m_outputLock.acquire();
 
-        /* add non-B to output queue */
         int idx = 0;
+        /* add non-B to output queue */
+        codedFrameOrderedIndex[idx] = bframes;
         list[bframes]->m_reorderedPts = pts[idx++];
+        list[bframes]->m_bPyramidLayer = 0;
         m_outputQueue.pushBack(*list[bframes]);
 
-        /* Add B-ref frame next to P frame in output queue, the B-ref encode before non B-ref frame */
-        if (brefs)
+        /* add the B frames to the output queue in the coding order of the hierarchical B-pyramid:
+         * each B-ref before the B frames that reference it. codedFrameOrderedIndex is populated in
+         * coded order so the duration calc below stays correct. */
+        if (m_param->bBPyramid == X265_B_PYRAMID_HIERARCHICAL)
+            pushBPyramid(list, bframes, pts, idx, codedFrameOrderedIndex, m_outputQueue);
+        else
         {
+            /* Add B-ref frame next to P frame in output queue, the B-ref encode before non B-ref frame */
+            if (brefs)
+            {
+                for (int i = 0; i < bframes; i++)
+                {
+                    if (list[i]->m_lowres.sliceType == X265_TYPE_BREF)
+                    {
+                        codedFrameOrderedIndex[idx] = i;
+                        list[i]->m_reorderedPts = pts[idx++];
+                        list[i]->m_bPyramidLayer = 1;
+                        m_outputQueue.pushBack(*list[i]);
+                    }
+                }
+            }
+
+            /* add B frames to output queue */
             for (int i = 0; i < bframes; i++)
             {
-                if (list[i]->m_lowres.sliceType == X265_TYPE_BREF)
+                /* push all the B frames into output queue except B-ref, which already pushed into output queue */
+                if (list[i]->m_lowres.sliceType != X265_TYPE_BREF)
                 {
+                    codedFrameOrderedIndex[idx] = i;
                     list[i]->m_reorderedPts = pts[idx++];
+                    list[i]->m_bPyramidLayer = 1;
                     m_outputQueue.pushBack(*list[i]);
                 }
             }
         }
 
-        /* add B frames to output queue */
-        for (int i = 0; i < bframes; i++)
+        /* Compute HRD CpbDpb delays */
         {
-            /* push all the B frames into output queue except B-ref, which already pushed into output queue */
-            if (list[i]->m_lowres.sliceType != X265_TYPE_BREF)
+            Frame *prevFrame = NULL;
+            for (int i = 0; i <= bframes; ++i)
             {
-                list[i]->m_reorderedPts = pts[idx++];
-                m_outputQueue.pushBack(*list[i]);
+                calculateDurations(list[codedFrameOrderedIndex[i]], prevFrame);
+                prevFrame = list[codedFrameOrderedIndex[i]];
             }
         }
-
 
         bool isKeyFrameAnalyse = (m_param->rc.cuTree || (m_param->rc.vbvBufferSize && m_param->lookaheadDepth));
         if (isKeyFrameAnalyse && IS_X265_TYPE_I(m_lastNonB->sliceType))
@@ -2628,12 +2979,13 @@ void Lookahead::slicetypeDecide()
             int j;
             for (j = 0; j < maxSearch; j++)
             {
+                setDurationsToLowres(curFrame);
                 frames[j + 1] = &curFrame->m_lowres;
                 curFrame = curFrame->m_next;
             }
             m_inputLock.release();
-
             frames[j + 1] = NULL;
+
             if (!m_param->rc.bStatRead)
                 slicetypeAnalyse(frames, true);
             bool bIsVbv = m_param->rc.vbvBufferSize > 0 && m_param->rc.vbvMaxBitrate > 0;
@@ -2654,8 +3006,63 @@ void Lookahead::slicetypeDecide()
     }
 }
 
+void Lookahead::calculateDurations(Frame *frame, Frame *prevFrame)
+{
+    frame->m_cpbDelay = m_cpbDelay;
+    frame->m_cpbDuration = frame->m_duration;
+    frame->m_codedPicCount = m_codedPicCount;
+
+    int dpbDelay = (int)((int64_t)frame->m_displayPicCount - (int64_t)m_codedPicCount);
+    /* largest re-ordering at highest temporal layer */
+    dpbDelay += ((m_param->bframes > 0) ? 1 : 0) + m_sps->numReorderPics[m_sps->maxTempSubLayers - 1];
+
+    if (dpbDelay < 0)
+    {
+        frame->m_cpbDelay += dpbDelay;
+        frame->m_dpbDelay = 0;
+
+        /* Bref and next B-frame cpbRemovalDelay can be equal on long sequence of doubling or tripling.
+         * larger m_dpbDelay offset could solve this, but numReorder+1 is the max allowed on UHD BD.
+         * To avoid two access units with the same cpb removal time, shift prior frame back by a tick. */
+        if (prevFrame && (prevFrame->m_cpbDelay == frame->m_cpbDelay))
+        {
+            prevFrame->m_cpbDelay -= 1;
+            prevFrame->m_dpbDelay += 1;
+        }
+    }
+    else
+    {
+        frame->m_dpbDelay = (uint32_t)dpbDelay;
+    }
+
+    setDurationsToLowres(frame);
+
+    /* Buffering Period SEI (attached with the keyframe) */
+    if (!m_param->bIntraRefresh && frame->m_lowres.bKeyframe)
+    {
+        m_cpbDelay = 0;
+    }
+
+    m_cpbDelay += frame->m_cpbDuration;
+    m_codedPicCount += frame->m_duration;
+}
+
+void Lookahead::setDurationsToLowres(Frame *frame)
+{
+    frame->m_lowres.dispPicCount = frame->m_displayPicCount;
+    frame->m_lowres.durationPicCount = frame->m_duration;
+
+    /* fair assumption: assume the cpb duration is equal to the display duration.
+     * It's only an issue with extreme VFR or low delay applications */
+    double durationSecs = frame->m_duration * frame->m_timebase;
+    frame->m_lowres.dispDurationSecs = durationSecs;
+    frame->m_lowres.cpbDurationSecs = durationSecs;
+}
+
 void Lookahead::vbvLookahead(Lowres **frames, int numFrames, int keyframe)
 {
+    /* the hierarchical B-pyramid (used unless temporal sub-layers define the mini-GOP) */
+    const bool bHierarchical = X265_HIERARCHICAL_BPYRAMID(m_param);
     int prevNonB = 0, curNonB = 1, idx = 0;
     while (curNonB < numFrames && IS_X265_TYPE_B(frames[curNonB]->sliceType))
         curNonB++;
@@ -2673,6 +3080,8 @@ void Lookahead::vbvLookahead(Lowres **frames, int numFrames, int keyframe)
             int p0 = IS_X265_TYPE_I(frames[curNonB]->sliceType) ? curNonB : prevNonB;
             frames[nextNonB]->plannedSatd[idx] = vbvFrameCost(frames, p0, curNonB, curNonB);
             frames[nextNonB]->plannedType[idx] = frames[curNonB]->sliceType;
+            frames[nextNonB]->plannedBQpCoef[idx] = 0;
+            frames[nextNonB]->plannedCpbDuration[idx] = frames[curNonB]->cpbDurationSecs;
 
             /* Save the nextNonB Cost in each B frame of the current miniGop */
             if (curNonB > miniGopEnd)
@@ -2680,13 +3089,57 @@ void Lookahead::vbvLookahead(Lowres **frames, int numFrames, int keyframe)
                 for (int j = nextB; j < miniGopEnd; j++)
                 {
                     frames[j]->plannedSatd[frames[j]->indB] = frames[nextNonB]->plannedSatd[idx];
-                    frames[j]->plannedType[frames[j]->indB++] = frames[nextNonB]->plannedType[idx];
+                    frames[j]->plannedType[frames[j]->indB] = frames[nextNonB]->plannedType[idx];
+                    frames[j]->plannedBQpCoef[frames[j]->indB] = 0;
+                    frames[j]->plannedCpbDuration[frames[j]->indB++] = frames[nextNonB]->plannedCpbDuration[idx];
                 }
             }
             idx++;
         }
 
         /* Handle the B-frames: coded order */
+        if (bHierarchical)
+        {
+            /* the B-refs, references, coding order and QPs the pyramid is encoded with */
+            BPyramidNode plan[X265_BPYRAMID_MAX_NODES];
+            const int count = bPyramidPlan(prevNonB, curNonB, plan);
+            const bool bP0Avail = frames[curNonB]->sliceType != X265_TYPE_IDR;
+            const int maxLayer = x265_clip3(1, 5, bPyramidMaxLayer(curNonB - prevNonB));
+            for (int k = 0; k < count; k++, idx++)
+            {
+                const BPyramidNode& cur = plan[k];
+                const int64_t satdCost = vbvFrameCost(frames, bPyramidRef0(cur, prevNonB, bP0Avail), cur.p1, cur.b);
+                const int type = cur.bRef ? X265_TYPE_BREF : X265_TYPE_B;
+                const double bQpCoef = bPyramidQpCoef(maxLayer, cur.layer, m_param->bPyramidQpScale);
+                frames[nextNonB]->plannedSatd[idx] = satdCost;
+                frames[nextNonB]->plannedType[idx] = type;
+                frames[nextNonB]->plannedBQpCoef[idx] = bQpCoef;
+                frames[nextNonB]->plannedCpbDuration[idx] = frames[cur.b]->cpbDurationSecs;
+
+                /* Save the cost in each B frame of the current miniGop coded before this one */
+                for (int j = nextB; j < miniGopEnd; j++)
+                {
+                    if (curNonB == miniGopEnd)
+                    {
+                        bool bCodedBefore = false;
+                        for (int c = 0; c < k && !bCodedBefore; c++)
+                            bCodedBefore = plan[c].b == j;
+                        if (!bCodedBefore)
+                            continue;
+                    }
+                    frames[j]->plannedSatd[frames[j]->indB] = satdCost;
+                    frames[j]->plannedType[frames[j]->indB] = type;
+                    frames[j]->plannedBQpCoef[frames[j]->indB] = bQpCoef;
+                    frames[j]->plannedCpbDuration[frames[j]->indB++] = frames[cur.b]->cpbDurationSecs;
+                }
+            }
+            prevNonB = curNonB;
+            curNonB++;
+            while (curNonB <= numFrames && IS_X265_TYPE_B(frames[curNonB]->sliceType))
+                curNonB++;
+            continue;
+        }
+
         if (m_param->bBPyramid && curNonB - prevNonB > 1)
             nextBRef = (prevNonB + curNonB + 1) / 2;
 
@@ -2708,10 +3161,18 @@ void Lookahead::vbvLookahead(Lowres **frames, int numFrames, int keyframe)
             }
             else
                 satdCost = vbvFrameCost(frames, prevNonB, curNonB, i);
+            /* the QP rate control will give this B frame; with temporal sub-layers its layer
+             * is approximated by the layer bPyramidPlan() gives it in the mini-GOP */
+            const int span = curNonB - prevNonB;
+            const double bQpCoef = m_param->bBPyramid == X265_B_PYRAMID_HIERARCHICAL
+                ? bPyramidQpCoef(x265_clip3(1, 5, bPyramidMaxLayer(span)), bPyramidLayerOf(span, i - prevNonB), m_param->bPyramidQpScale)
+                : 1.0;
             frames[nextNonB]->plannedSatd[idx] = satdCost;
             frames[nextNonB]->plannedType[idx] = type;
-            /* Save the nextB Cost in each B frame of the current miniGop */
+            frames[nextNonB]->plannedBQpCoef[idx] = bQpCoef;
+            frames[nextNonB]->plannedCpbDuration[idx] = frames[i]->cpbDurationSecs;
 
+            /* Save the nextB Cost in each B frame of the current miniGop */
             for (int j = nextB; j < miniGopEnd; j++)
             {
                 if (curBRef && curBRef == i)
@@ -2719,7 +3180,9 @@ void Lookahead::vbvLookahead(Lowres **frames, int numFrames, int keyframe)
                 if (j >= i && j !=nextBRef)
                     continue;
                 frames[j]->plannedSatd[frames[j]->indB] = satdCost;
-                frames[j]->plannedType[frames[j]->indB++] = type;
+                frames[j]->plannedType[frames[j]->indB] = type;
+                frames[j]->plannedBQpCoef[frames[j]->indB] = bQpCoef;
+                frames[j]->plannedCpbDuration[frames[j]->indB++] = frames[i]->cpbDurationSecs;
             }
         }
         prevNonB = curNonB;
@@ -2755,12 +3218,24 @@ void Lookahead::slicetypeAnalyse(Lowres **frames, bool bKeyframe)
     int resetStart;
     bool bIsVbvLookahead = m_param->rc.vbvBufferSize && m_param->lookaheadDepth;
 
+    int64_t keyintTimeLimit = (int64_t)m_param->keyframeMax + m_lastKeyframe
+                            - ((int64_t)frames[0]->dispPicCount + (int64_t)frames[0]->durationPicCount);
+    int64_t extendedKeyIntTime = keyintTimeLimit + m_param->gopLookahead;
+
+    int keyIntFrameCnt = 0, keyIntFrameCntExtended = 0;
+    int64_t durationAhead = 0;
+
     /* count undecided frames */
     for (framecnt = 0; framecnt < maxSearch; framecnt++)
     {
         Lowres *fenc = frames[framecnt + 1];
         if (!fenc || fenc->sliceType != X265_TYPE_AUTO)
             break;
+        durationAhead += fenc->durationPicCount;
+        if (durationAhead <= keyintTimeLimit)
+            ++keyIntFrameCnt;
+        if (durationAhead <= extendedKeyIntTime)
+            ++keyIntFrameCntExtended;
     }
 
     if (!framecnt && m_param->analysisLoadReuseLevel != 1)
@@ -2784,7 +3259,7 @@ void Lookahead::slicetypeAnalyse(Lowres **frames, bool bKeyframe)
                 nextZoneStart += (i + 1 < m_param->rc.zonefileCount) ? m_param->rc.zones[i + 1].startFrame + m_param->rc.zones[i + 1].zoneParam->radl : m_param->totalFrames;
                 if (curZoneStart <= frames[0]->frameNum && nextZoneStart > frames[0]->frameNum)
                     m_param->keyframeMax = nextZoneStart - curZoneStart;
-                if (m_param->rc.zones[m_param->rc.zonefileCount - 1].startFrame <= frames[0]->frameNum && nextZoneStart == 0)
+                if (m_param->rc.zones[m_param->rc.zonefileCount - 1].startFrame <= frames[0]->frameNum && nextZoneStart == m_param->totalFrames)
                     m_param->keyframeMax = m_param->rc.zones[0].keyframeMax;
             }
         }
@@ -2793,19 +3268,26 @@ void Lookahead::slicetypeAnalyse(Lowres **frames, bool bKeyframe)
     int keylimit = m_param->keyframeMax;
     if (frames[0]->frameNum < m_param->chunkEnd)
     {
-        int chunkStart = (m_param->chunkStart - m_lastKeyframe - 1);
-        int chunkEnd = (m_param->chunkEnd - m_lastKeyframe);
-        if ((chunkStart > 0) && (chunkStart < m_param->keyframeMax))
+        int chunkStart = (m_param->chunkStart - m_lastKeyframeNum - 1);
+        int chunkEnd = (m_param->chunkEnd - m_lastKeyframeNum);
+        if ((chunkStart > 0) && (chunkStart < keylimit))
             keylimit = chunkStart;
-        else if ((chunkEnd > 0) && (chunkEnd < m_param->keyframeMax))
+        else if ((chunkEnd > 0) && (chunkEnd < keylimit))
             keylimit = chunkEnd;
     }
 
-    int keyFrameLimit = keylimit + m_lastKeyframe - frames[0]->frameNum - 1;
-    if (m_param->gopLookahead && keyFrameLimit <= m_param->bframes + 1)
-        keyintLimit = keyFrameLimit + m_param->gopLookahead;
+    /* Stop planning before the chunk start or end frame, so that frame can become a keyframe */
+    if (keylimit < m_param->keyframeMax)
+    {
+        int chunkFrameCnt = X265_MAX(0, keylimit + m_lastKeyframeNum - frames[0]->frameNum - 1);
+        keyIntFrameCnt = X265_MIN(keyIntFrameCnt, chunkFrameCnt);
+        keyIntFrameCntExtended = X265_MIN(keyIntFrameCntExtended, chunkFrameCnt + m_param->gopLookahead);
+    }
+
+    if (m_param->gopLookahead && keyIntFrameCnt <= m_param->bframes + 1)
+        keyintLimit = keyIntFrameCntExtended;
     else
-        keyintLimit = keyFrameLimit;
+        keyintLimit = keyIntFrameCnt;
 
     origNumFrames = numFrames = m_param->bIntraRefresh ? framecnt : X265_MIN(framecnt, keyintLimit);
 
@@ -2823,6 +3305,7 @@ void Lookahead::slicetypeAnalyse(Lowres **frames, bool bKeyframe)
 
         if (m_bBatchMotionSearch)
         {
+            ProfileLookaheadTimeCount(m_framecostElapsedTime, m_countFramecosts);
             /* pre-calculate all motion searches, using many worker threads */
             CostEstimateGroup estGroup(*this, frames);
             for (int b = 2; b < numFrames; b++)
@@ -2906,7 +3389,7 @@ void Lookahead::slicetypeAnalyse(Lowres **frames, bool bKeyframe)
             frames[1]->sliceType = X265_TYPE_I;
             return;
         }
-        if (m_param->gopLookahead && (keyFrameLimit >= 0) && (keyFrameLimit <= m_param->bframes + 1))
+        if (m_param->gopLookahead && (keyIntFrameCnt >= 0) && (keyIntFrameCnt <= m_param->bframes + 1))
         {
             bool sceneTransition = m_isSceneTransition;
             m_extendGopBoundary = false;
@@ -3012,7 +3495,19 @@ void Lookahead::slicetypeAnalyse(Lowres **frames, bool bKeyframe)
             bool bForceRADL = zoneRadl || (m_param->radl && (m_param->keyframeMax == m_param->keyframeMin));
             bool bLastMiniGop = (framecnt >= m_param->bframes + 1) ? false : true;
             int radl = m_param->radl ? m_param->radl : zoneRadl;
-            int preRADL = m_lastKeyframe + m_param->keyframeMax - radl - 1; /*Frame preceeding RADL in POC order*/
+            int nextIRAP = -1;
+            int minDiff = 1 << 30;
+            for (int j = numFrames; j > 0; --j)
+            {
+                int diff = (int)(frames[j]->dispPicCount - m_lastKeyframe) + (int)frames[j]->durationPicCount;
+                if (diff > m_param->keyframeMax && diff < minDiff)
+                {
+                    minDiff = diff;
+                    nextIRAP = j;
+                }
+            }
+            /* radl in frame counts: frame preceeding RADL in POC order*/
+            int preRADL = nextIRAP > 0 ? frames[nextIRAP]->frameNum - radl - 1 : -1;
             if (bForceRADL && (frames[0]->frameNum == preRADL) && !bLastMiniGop)
             {
                 int j = 1;
@@ -3049,15 +3544,22 @@ void Lookahead::slicetypeAnalyse(Lowres **frames, bool bKeyframe)
         if (m_param->rc.cuTree)
             cuTree(frames, X265_MIN(numFrames, m_param->keyframeMax), bKeyframe);
 
-        if (m_param->gopLookahead && (keyFrameLimit >= 0) && (keyFrameLimit <= m_param->bframes + 1) && !m_extendGopBoundary)
-            keyintLimit = keyFrameLimit;
+        if (m_param->gopLookahead && (keyIntFrameCnt >= 0) && (keyIntFrameCnt <= m_param->bframes + 1) && !m_extendGopBoundary)
+            keyintLimit = keyIntFrameCnt;
 
         if (!m_param->bIntraRefresh)
-            for (int j = keyintLimit + 1; j <= numFrames; j += m_param->keyframeMax)
+        {
+            int64_t lastKeyDisp = 0;
+            for (int j = keyintLimit + 1; j <= numFrames; ++j)
             {
-                frames[j]->sliceType = X265_TYPE_I;
-                resetStart = X265_MIN(resetStart, j + 1);
+                if (j == keyintLimit + 1 || frames[j]->dispPicCount - lastKeyDisp + (int64_t)frames[j]->durationPicCount > m_param->keyframeMax)
+                {
+                    frames[j]->sliceType = X265_TYPE_I;
+                    resetStart = X265_MIN(resetStart, j + 1);
+                    lastKeyDisp = frames[j]->dispPicCount;
+                }
             }
+        }
 
         if (bIsVbvLookahead)
             vbvLookahead(frames, numFrames, bKeyframe);
@@ -3175,7 +3677,7 @@ bool Lookahead::scenecut(Lowres **frames, int p0, int p1, bool bRealScenecut, in
        analysis detected scenecuts which were later nulled due to scene transitioning, in which 
        case do not return a true scenecut for this frame */
 
-    if (!frames[p1]->bScenecut)
+    if (!frames[p1]->bScenecut && m_param->bframes)
         return false;
 
     return scenecutInternal(frames, p0, p1, bRealScenecut);
@@ -3189,7 +3691,7 @@ bool Lookahead::scenecutInternal(Lowres **frames, int p0, int p1, bool bRealScen
     estGroup.singleCost(p0, p1, p1);
     int64_t icost = frame->costEst[0][0];
     int64_t pcost = frame->costEst[p1 - p0][0];
-    int gopSize = (frame->frameNum - m_lastKeyframe) % m_param->keyframeMax;
+    int gopSize = (frame->dispPicCount - m_lastKeyframe) % m_param->keyframeMax;
     float threshMax = (float)(m_param->scenecutThreshold / 100.0);
     /* magic numbers pulled out of thin air */
     float threshMin = (float)(threshMax * 0.25);
@@ -3216,6 +3718,7 @@ bool Lookahead::scenecutInternal(Lowres **frames, int p0, int p1, bool bRealScen
     {
         int imb = frame->intraMbs[p1 - p0];
         int pmb = m_8x8Blocks - imb;
+        frame->bScenecut = res; // for csv log
         x265_log(m_param, X265_LOG_DEBUG, "scene cut at %d Icost:%d Pcost:%d ratio:%.4f bias:%.4f gop:%d (imb:%d pmb:%d)\n",
                  frame->frameNum, icost, pcost, 1. - (double)pcost / icost, bias, gopSize, imb, pmb);
     }
@@ -3433,6 +3936,19 @@ int Lookahead::findSliceType(int poc)
     return out_slicetype;
 }
 
+/* Cost of the B frames between anchors cur_p and next_p with the references of the hierarchical
+ * B-pyramid of bPyramidPlan(), in coding order; stops once it reaches threshold */
+int64_t Lookahead::slicetypePathCostBPyramid(Lowres **frames, int cur_p, int next_p, int64_t threshold)
+{
+    CostEstimateGroup estGroup(*this, frames);
+    BPyramidNode plan[X265_BPYRAMID_MAX_NODES];
+    const int count = bPyramidPlan(cur_p, next_p, plan);
+    int64_t cost = 0;
+    for (int k = 0; k < count && cost < threshold; k++)
+        cost += estGroup.singleCost(plan[k].p0, plan[k].p1, plan[k].b);
+    return cost;
+}
+
 int64_t Lookahead::slicetypePathCost(Lowres **frames, char *path, int64_t threshold)
 {
     int64_t cost = 0;
@@ -3456,7 +3972,9 @@ int64_t Lookahead::slicetypePathCost(Lowres **frames, char *path, int64_t thresh
         if (cost > threshold)
             break;
 
-        if (m_param->bBPyramid && next_p - cur_p > 2)
+        if (X265_HIERARCHICAL_BPYRAMID(m_param))
+            cost += slicetypePathCostBPyramid(frames, cur_p, next_p, threshold - cost);
+        else if (m_param->bBPyramid && next_p - cur_p > 2)
         {
             int middle = cur_p + (next_p - cur_p) / 2;
             cost += estGroup.singleCost(cur_p, next_p, middle);
@@ -3489,7 +4007,18 @@ void Lookahead::aqMotion(Lowres **frames, bool bIntra)
         while (frames[lastnonb]->sliceType != X265_TYPE_P)
             lastnonb++;
         bframes = lastnonb - 1;
-        if (m_param->bBPyramid && bframes > 1)
+        if (X265_HIERARCHICAL_BPYRAMID(m_param))
+        {
+            if (bframes > 2)
+            {
+                CostEstimateGroup estGroup(*this, frames);
+                aqMotionBPyramid(frames, estGroup, curnonb, lastnonb);
+            }
+            else
+                for (i = 1; i < lastnonb; i++)
+                    calcMotionAdaptiveQuantFrame(frames, curnonb, lastnonb, i);
+        }
+        else if (m_param->bBPyramid && bframes > 1)
         {
             int middle = (bframes + 1) / 2;
             for (i = 1; i < lastnonb; i++)
@@ -3505,6 +4034,19 @@ void Lookahead::aqMotion(Lowres **frames, bool bIntra)
             for (i = 1; i < lastnonb; i++)
                 calcMotionAdaptiveQuantFrame(frames, curnonb, lastnonb, i);
         calcMotionAdaptiveQuantFrame(frames, curnonb, lastnonb, lastnonb);
+    }
+}
+
+/* Motion AQ of the B frames between anchors p0 and p1 with the references of the hierarchical
+ * B-pyramid of bPyramidPlan(), in coding order */
+void Lookahead::aqMotionBPyramid(Lowres **frames, CostEstimateGroup& estGroup, int p0, int p1)
+{
+    BPyramidNode plan[X265_BPYRAMID_MAX_NODES];
+    const int count = bPyramidPlan(p0, p1, plan);
+    for (int k = 0; k < count; k++)
+    {
+        estGroup.singleCost(plan[k].p0, plan[k].p1, plan[k].b);
+        calcMotionAdaptiveQuantFrame(frames, plan[k].p0, plan[k].p1, plan[k].b);
     }
 }
 
@@ -3564,6 +4106,34 @@ void Lookahead::calcMotionAdaptiveQuantFrame(Lowres **frames, int p0, int p1, in
     }
 }
 
+namespace {
+
+/* Use the tick ratio when the durations are known and inside the clip range. */
+bool useTickRatio(const Lowres* frame, const CuTreeDuration& duration)
+{
+    return frame->durationPicCount && duration.totalTicks && duration.numFrames &&
+           frame->dispDurationSecs >= MIN_FRAME_DURATION && frame->dispDurationSecs <= MAX_FRAME_DURATION &&
+           duration.averageSecs >= MIN_FRAME_DURATION && duration.averageSecs <= MAX_FRAME_DURATION;
+}
+
+/* Average duration / frame duration in Q8. */
+int cuTreeFpsFactorQ8(const Lowres* frame, const CuTreeDuration& duration)
+{
+    if (useTickRatio(frame, duration))
+        return (int)((duration.totalTicks << 8) / ((uint64_t)duration.numFrames * frame->durationPicCount));
+    return (int)(CLIP_DURATION(duration.averageSecs) / CLIP_DURATION(frame->dispDurationSecs) * 256);
+}
+
+/* Frame duration / average duration. */
+double cuTreePropagateFactor(const Lowres* frame, const CuTreeDuration& duration)
+{
+    if (useTickRatio(frame, duration))
+        return (double)((uint64_t)duration.numFrames * frame->durationPicCount) / (double)duration.totalTicks;
+    return CLIP_DURATION(frame->dispDurationSecs) / CLIP_DURATION(duration.averageSecs);
+}
+
+}
+
 void Lookahead::cuTree(Lowres **frames, int numframes, bool bIntra)
 {
     int idx = !bIntra;
@@ -3572,10 +4142,15 @@ void Lookahead::cuTree(Lowres **frames, int numframes, bool bIntra)
 
     x265_emms();
     double totalDuration = 0.0;
+    CuTreeDuration duration;
+    duration.totalTicks = 0;
+    duration.numFrames = numframes + 1;
     for (int j = 0; j <= numframes; j++)
-        totalDuration += (double)m_param->fpsDenom / m_param->fpsNum;
-
-    double averageDuration = totalDuration / (numframes + 1);
+    {
+        totalDuration += frames[j]->dispDurationSecs;
+        duration.totalTicks += frames[j]->durationPicCount;
+    }
+    duration.averageSecs = totalDuration / duration.numFrames;
 
     int i = numframes;
 
@@ -3623,7 +4198,12 @@ void Lookahead::cuTree(Lowres **frames, int numframes, bool bIntra)
 
         memset(frames[curnonb]->propagateCost, 0, m_cuCount * sizeof(uint16_t));
         bframes = lastnonb - curnonb - 1;
-        if (m_param->bBPyramid && bframes > 1)
+        if (X265_HIERARCHICAL_BPYRAMID(m_param) && bframes > 2)
+        {
+            cuTreeBPyramid(frames, estGroup, duration, curnonb, lastnonb);
+            i = curnonb;
+        }
+        else if (m_param->bBPyramid && !X265_HIERARCHICAL_BPYRAMID(m_param) && bframes > 1)
         {
             int middle = (bframes + 1) / 2 + curnonb;
             estGroup.singleCost(curnonb, lastnonb, middle);
@@ -3635,39 +4215,104 @@ void Lookahead::cuTree(Lowres **frames, int numframes, bool bIntra)
                 if (i != middle)
                 {
                     estGroup.singleCost(p0, p1, i);
-                    estimateCUPropagate(frames, averageDuration, p0, p1, i, 0);
+                    estimateCUPropagate(frames, duration, p0, p1, i, 0);
                 }
                 i--;
             }
 
-            estimateCUPropagate(frames, averageDuration, curnonb, lastnonb, middle, 1);
+            estimateCUPropagate(frames, duration, curnonb, lastnonb, middle, 1);
         }
         else
         {
             while (i > curnonb)
             {
                 estGroup.singleCost(curnonb, lastnonb, i);
-                estimateCUPropagate(frames, averageDuration, curnonb, lastnonb, i, 0);
+                estimateCUPropagate(frames, duration, curnonb, lastnonb, i, 0);
                 i--;
             }
         }
-        estimateCUPropagate(frames, averageDuration, curnonb, lastnonb, lastnonb, 1);
+        estimateCUPropagate(frames, duration, curnonb, lastnonb, lastnonb, 1);
         lastnonb = curnonb;
     }
 
     if (!m_param->lookaheadDepth)
     {
         estGroup.singleCost(0, lastnonb, lastnonb);
-        estimateCUPropagate(frames, averageDuration, 0, lastnonb, lastnonb, 1);
+        estimateCUPropagate(frames, duration, 0, lastnonb, lastnonb, 1);
         std::swap(frames[lastnonb]->propagateCost, frames[0]->propagateCost);
     }
 
-    cuTreeFinish(frames[lastnonb], averageDuration, lastnonb);
-    if (m_param->bBPyramid && bframes > 1 && !m_param->rc.vbvBufferSize)
-        cuTreeFinish(frames[lastnonb + (bframes + 1) / 2], averageDuration, 0);
+    cuTreeFinish(frames[lastnonb], duration, lastnonb);
+    if (X265_HIERARCHICAL_BPYRAMID(m_param))
+    {
+        if (bframes > 2 && !m_param->rc.vbvBufferSize)
+            cuTreeFinishBPyramid(frames, duration, lastnonb, lastnonb + bframes + 1);
+    }
+    else if (m_param->bBPyramid && bframes > 1 && !m_param->rc.vbvBufferSize)
+        cuTreeFinish(frames[lastnonb + (bframes + 1) / 2], duration, 0);
 }
 
-void Lookahead::estimateCUPropagate(Lowres **frames, double averageDuration, int p0, int p1, int b, int referenced)
+/* Propagates the B frames between anchors p0 and p1 along the hierarchical B-pyramid of
+ * bPyramidPlan(): each B-ref collects the propagate cost of the frames referencing it before
+ * passing its own on to its references */
+void Lookahead::cuTreeBPyramid(Lowres **frames, CostEstimateGroup& estGroup, const CuTreeDuration& duration, int p0, int p1)
+{
+    BPyramidNode plan[X265_BPYRAMID_MAX_NODES];
+    const int count = bPyramidPlan(p0, p1, plan);
+    if (m_pool && m_pool->m_numWorkers > 1 && m_numCoopSlices == 1 && m_param->bFrameAdaptive == X265_B_ADAPT_NONE)
+    {
+        CostEstimateGroup batch(*this, frames);
+        for (int k = 0; k < count; k++)
+        {
+            const BPyramidNode &node = plan[k];
+            const Lowres *frame = frames[node.b];
+            if (frame->costEst[node.b - node.p0][node.p1 - node.b] < 0 ||
+                frame->rowSatds[node.b - node.p0][node.p1 - node.b][0] == -1)
+                batch.add(node.p0, node.p1, node.b);
+        }
+        if (batch.m_jobTotal)
+            batch.finishBatch();
+
+        for (int k = 0; k < count; k++)
+            if (plan[k].bRef)
+                memset(frames[plan[k].b]->propagateCost, 0, m_cuCount * sizeof(uint16_t));
+        for (int k = count - 1; k >= 0; k--)
+        {
+            const BPyramidNode &node = plan[k];
+            estimateCUPropagate(frames, duration, node.p0, node.p1, node.b, node.bRef);
+        }
+        return;
+    }
+    cuTreePropagateBPyramid(frames, estGroup, duration, plan, 0, count);
+}
+
+/* Propagates the sibling subtrees plan[first..end) of the pyramid, the last one first (later
+ * frames first, as without the pyramid) */
+void Lookahead::cuTreePropagateBPyramid(Lowres **frames, CostEstimateGroup& estGroup, const CuTreeDuration& duration,
+    const BPyramidNode* plan, int first, int end)
+{
+    if (first >= end)
+        return;
+
+    const BPyramidNode& node = plan[first];
+    cuTreePropagateBPyramid(frames, estGroup, duration, plan, node.end, end);
+    estGroup.singleCost(node.p0, node.p1, node.b);
+    if (node.bRef)
+        memset(frames[node.b]->propagateCost, 0, m_cuCount * sizeof(uint16_t));
+    cuTreePropagateBPyramid(frames, estGroup, duration, plan, first + 1, node.end);
+    estimateCUPropagate(frames, duration, node.p0, node.p1, node.b, node.bRef);
+}
+
+void Lookahead::cuTreeFinishBPyramid(Lowres **frames, const CuTreeDuration& duration, int p0, int p1)
+{
+    BPyramidNode plan[X265_BPYRAMID_MAX_NODES];
+    const int count = bPyramidPlan(p0, p1, plan);
+    for (int k = 0; k < count; k++)
+        if (plan[k].bRef)
+            cuTreeFinish(frames[plan[k].b], duration, 0);
+}
+
+void Lookahead::estimateCUPropagate(Lowres **frames, const CuTreeDuration& duration, int p0, int p1, int b, int referenced)
 {
     uint16_t *refCosts[2] = { frames[p0]->propagateCost, frames[p1]->propagateCost };
     int32_t distScaleFactor = (((b - p0) << 8) + ((p1 - p0) >> 1)) / (p1 - p0);
@@ -3680,7 +4325,7 @@ void Lookahead::estimateCUPropagate(Lowres **frames, double averageDuration, int
     uint16_t *propagateCost = frames[b]->propagateCost;
 
     x265_emms();
-    double fpsFactor = CLIP_DURATION((double)m_param->fpsDenom / m_param->fpsNum) / CLIP_DURATION(averageDuration);
+    double fpsFactor = cuTreePropagateFactor(frames[b], duration);
 
     /* For non-referred frames the source costs are always zero, so just memset one row and re-use it. */
     if (!referenced)
@@ -3772,12 +4417,12 @@ void Lookahead::estimateCUPropagate(Lowres **frames, double averageDuration, int
     }
 
     if (m_param->rc.vbvBufferSize && m_param->lookaheadDepth && referenced)
-        cuTreeFinish(frames[b], averageDuration, b == p1 ? b - p0 : 0);
+        cuTreeFinish(frames[b], duration, b == p1 ? b - p0 : 0);
 }
 
-void Lookahead::computeCUTreeQpOffset(Lowres *frame, double averageDuration, int ref0Distance)
+void Lookahead::computeCUTreeQpOffset(Lowres *frame, const CuTreeDuration& duration, int ref0Distance)
 {
-    int fpsFactor = (int)(CLIP_DURATION(averageDuration) / CLIP_DURATION((double)m_param->fpsDenom / m_param->fpsNum) * 256);
+    int fpsFactor = cuTreeFpsFactorQ8(frame, duration);
     uint32_t loopIncr = (m_param->rc.qgSize == 8) ? 8 : 16;
 
     double weightdelta = 0.0;
@@ -3915,15 +4560,15 @@ void Lookahead::computeCUTreeQpOffset(Lowres *frame, double averageDuration, int
     }
 }
 
-void Lookahead::cuTreeFinish(Lowres *frame, double averageDuration, int ref0Distance)
+void Lookahead::cuTreeFinish(Lowres *frame, const CuTreeDuration& duration, int ref0Distance)
 {
     if (m_param->rc.hevcAq)
     {
-        computeCUTreeQpOffset(frame, averageDuration, ref0Distance);
+        computeCUTreeQpOffset(frame, duration, ref0Distance);
     }
     else
     {
-        int fpsFactor = (int)(CLIP_DURATION(averageDuration) / CLIP_DURATION((double)m_param->fpsDenom / m_param->fpsNum) * 256);
+        int fpsFactor = cuTreeFpsFactorQ8(frame, duration);
         double weightdelta = 0.0;
 
         if (ref0Distance && frame->weightedCostDelta[ref0Distance - 1] > 0)
@@ -4059,9 +4704,30 @@ void CostEstimateGroup::add(int p0, int p1, int b)
     m_batchMode = true;
 
     Estimate& e = m_estimates[m_jobTotal++];
-    e.p0 = p0;
-    e.p1 = p1;
-    e.b = b;
+    e.p0       = p0;
+    e.p1       = p1;
+    e.b        = b;
+    e.blockRow = -1;
+    e.MElevel  = -1;
+    e.frame    = NULL;
+
+    if (m_jobTotal == MAX_BATCH_SIZE)
+        finishBatch();
+}
+
+void CostEstimateGroup::addRow(int refIdx, int poc, int curPoc, int blockRow, int level, Frame* frame)
+{
+    X265_CHECK(m_batchMode || !m_jobTotal,
+               "single CostEstimateGroup instance cannot mix batch modes\n");
+    m_batchMode = true;
+
+    Estimate& e  = m_estimates[m_jobTotal++];
+    e.p0         = refIdx;
+    e.p1         = poc;
+    e.b          = curPoc;
+    e.blockRow   = blockRow;
+    e.MElevel    = level;
+    e.frame      = frame;
 
     if (m_jobTotal == MAX_BATCH_SIZE)
         finishBatch();
@@ -4083,8 +4749,10 @@ void CostEstimateGroup::processTasks(int workerThreadID)
     if (workerThreadID < 0)
         id = pool ? pool->m_numWorkers : 0;
     LookaheadTLD& tld = m_lookahead.m_tld[id];
-    MotionEstimatorTLD& m_metld = m_lookahead.m_metld[id];
 
+#if X265_ENABLE_COOPSLICE_FALSE_SHARING_REDUCTION
+    bool retryPeers = workerThreadID < 0 && m_batchMode && pool && m_bondedPeerCount == m_exitedPeerCount.get();
+#endif
     m_lock.acquire();
     while (m_jobAcquired < m_jobTotal)
     {
@@ -4093,22 +4761,43 @@ void CostEstimateGroup::processTasks(int workerThreadID)
 
         if (m_batchMode)
         {
-            ProfileLookaheadTime(tld.batchElapsedTime, tld.countBatches);
             ProfileScopeEvent(estCostSingle);
-
             Estimate& e = m_estimates[i];
-            Frame* curFrame = m_lookahead.m_inputQueue.getPOC(e.b);
-
-            if (m_lookahead.m_param->bEnableTemporalFilter && curFrame && (curFrame->m_lowres.sliceType == X265_TYPE_IDR || curFrame->m_lowres.sliceType == X265_TYPE_I || curFrame->m_lowres.sliceType == X265_TYPE_P))
+            Frame* curFrame = e.frame;
+            if (m_lookahead.m_param->bEnableTemporalFilter && curFrame && curFrame->m_lowres.bApplyFilter)
             {
-                estimatelowresmotion(m_metld, curFrame, e.p0);
+                ProfileLookaheadTime(tld.mcstfBatchElapsedTime);
+                MotionEstimatorTLD& m_metld = m_lookahead.m_metld[id];
+
+                m_metld.m_bitDepth = curFrame->m_param->internalBitDepth;
+                TemporalFilterRefPicInfo* ref = &curFrame->m_mcstfRefList[e.p0];
+                Lowres *lowres = &curFrame->m_lowres;
+                const int rowSize = PARALLEL_ME_ROWSIZE;
+                if (e.MElevel == 0)
+                    m_metld.motionEstimationLuma(ref->mvs0, ref->mvsStride0, lowres->lowerResPlane[0], (int)(lowres->lumaStride / 2), (lowres->lines / 2), (lowres->width / 2), ref->lowerRes, e.blockRow, rowSize);
+                else if (e.MElevel == 1)
+                    m_metld.motionEstimationLuma(ref->mvs1, ref->mvsStride1, lowres->lowresPlane[0], (int)(lowres->lumaStride), (lowres->lines), (lowres->width), ref->lowres, e.blockRow, rowSize, ref->mvs0, ref->mvsStride0, 2);
+                else if (e.MElevel == 2)
+                {
+                    m_metld.motionEstimationLuma(ref->mvs2, ref->mvsStride2, curFrame->m_fencPic->m_picOrg[0], (int)curFrame->m_fencPic->m_stride, curFrame->m_fencPic->m_picHeight, curFrame->m_fencPic->m_picWidth, ref->picBuffer->m_picOrg[0], e.blockRow, rowSize, ref->mvs1, ref->mvsStride1, 2);
+                    /* level 3 needs the source block variances of these rows; the first reference's jobs
+                     * compute them once for all references (each level finishes before the next starts) */
+                    if (!e.p0)
+                        m_metld.computeBlockVariance(curFrame->m_fencPic, curFrame->m_mcstf->m_blockVariance, curFrame->m_mcstf->m_blockVarStride, e.blockRow, rowSize);
+                }
+                else if (e.MElevel == 3)
+                    m_metld.motionEstimationLumaDoubleRes(ref->mvs, ref->mvsStride, curFrame->m_fencPic, ref->picBuffer, ref->mvs2, ref->mvsStride2, 1, ref->error, ref->ssd, e.blockRow, rowSize,
+                        curFrame->m_mcstf->m_blockVariance, curFrame->m_mcstf->m_blockVarStride);
             }
             else
+            {
+                ProfileLookaheadTime(tld.framecostBatchElapsedTime);
                 estimateFrameCost(tld, e.p0, e.p1, e.b, false);
+            }
         }
         else
         {
-            ProfileLookaheadTime(tld.coopSliceElapsedTime, tld.countCoopSlices);
+            ProfileLookaheadTime(tld.coopSliceElapsedTime);
             ProfileScopeEvent(estCostCoop);
 
             X265_CHECK(i < MAX_COOP_SLICES, "impossible number of coop slices\n");
@@ -4145,6 +4834,12 @@ void CostEstimateGroup::processTasks(int workerThreadID)
         }
 
         m_lock.acquire();
+#if X265_ENABLE_COOPSLICE_FALSE_SHARING_REDUCTION
+        if (retryPeers && m_jobAcquired < m_jobTotal && tryBondPeers(*pool, m_jobTotal - m_jobAcquired))
+        {
+            retryPeers = false;
+        }
+#endif
     }
     m_lock.release();
 }
@@ -4182,7 +4877,10 @@ int64_t CostEstimateGroup::estimateFrameCost(LookaheadTLD& tld, int p0, int p1, 
             /* Use cooperative mode if a thread pool is available and the cost estimate is
              * going to need motion searches or bidir measurements */
 
-            memset(&m_slice, 0, sizeof(Slice) * m_lookahead.m_numCoopSlices);
+#if X265_ENABLE_COOPSLICE_FALSE_SHARING_REDUCTION
+            X265_CHECK(m_slice != NULL, "cooperative slice storage not allocated\n");
+#endif
+            memset(m_slice, 0, sizeof(CoopSlice) * m_lookahead.m_numCoopSlices);
 
             m_lock.acquire();
             X265_CHECK(!m_batchMode, "single CostEstimateGroup instance cannot mix batch modes\n");
@@ -4256,11 +4954,13 @@ void CostEstimateGroup::estimateCUCost(LookaheadTLD& tld, int cuX, int cuY, int 
     Lowres *fref1 = m_frames[p1];
     Lowres *fenc  = m_frames[b];
 
-    ReferencePlanes *wfref0 = fenc->weightedRef[b - p0].isWeighted && !hme ? &fenc->weightedRef[b - p0] : fref0;
+    ReferencePlanes *wfref0 = (bool)fenc->weightedRef[b - p0].isWeighted && !hme ? &fenc->weightedRef[b - p0] : fref0;
 
     const int widthInCU = hme ? m_lookahead.m_4x4Width : m_lookahead.m_8x8Width;
     const int heightInCU = hme ? m_lookahead.m_4x4Height : m_lookahead.m_8x8Height;
     const int bBidir = (b < p1);
+    /* with the hierarchical B-pyramid the zero-MV skip cost is also used for P frames */
+    const bool bSkipCost = bBidir || m_lookahead.m_param->bBPyramid == X265_B_PYRAMID_HIERARCHICAL;
     const int cuXY = cuX + cuY * widthInCU;
     const int cuXY_4x4 = (cuX / 2) + (cuY / 2) * widthInCU / 2;
     const int cuSize = X265_LOWRES_CU_SIZE;
@@ -4338,7 +5038,7 @@ void CostEstimateGroup::estimateCUCost(LookaheadTLD& tld, int cuX, int cuY, int 
                 int cost = tld.me.bufSATD(src, stride);
                 COPY2_IF_LT(mvpcost, cost, mvp, mvc[idx]);
                 /* Except for mv0 case, everyting else is likely to have enough residual to not trigger the skip. */
-                if (!mvp.notZero() && bBidir)
+                if (!mvp.notZero() && bSkipCost)
                     skipCost = cost;
             }
         }
@@ -4350,7 +5050,7 @@ void CostEstimateGroup::estimateCUCost(LookaheadTLD& tld, int cuX, int cuY, int 
             fencCost = tld.me.motionEstimate(fref, mvmin, mvmax, mvp, 0, NULL, searchRange, *fencMV, m_lookahead.m_param->maxSlices, 0);
         else
             fencCost = tld.me.motionEstimate(fref, mvmin, mvmax, mvp, 0, NULL, searchRange, *fencMV, m_lookahead.m_param->maxSlices, 0, fref->lowerResPlane[0]);
-        if (skipCost < 64 && skipCost < fencCost && bBidir)
+        if (skipCost < 64 && skipCost < fencCost && bSkipCost)
         {
             fencCost = skipCost;
             *fencMV = 0;

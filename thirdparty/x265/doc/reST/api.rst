@@ -289,6 +289,17 @@ If you wish to override the lookahead or rate control for a given
 picture you may specify a slicetype other than X265_TYPE_AUTO, or a
 forceQP value other than 0.
 
+With **bEmitFrameFieldInfo** enabled, emit Pic Timing SEI every access unit
+to convey each picture's **picStruct**. Its purpose is to aid the display or
+perform pulldown. Refer to the PicStruct enumeration or ITU H.265 Table D.2.
+
+User SEI messages can be attached to a picture with **userSEI**. For a
+payload of type USER_DATA_UNREGISTERED, x265 by default writes its own
+UUID (2CA2DE09-B517-47DB-BB55-A4FE7FC2FC4E) in front of the payload. If
+the payload already starts with your own 16-byte uuid_iso_iec_11578, set
+**bUserSEIRaw** (:option:`--sei-udu-raw`) so it is written verbatim;
+payloads smaller than 16 bytes are then skipped with an error.
+
 x265 does not modify the picture structure provided as input, so you may
 reuse a single **x265_picture** for all pictures passed to a single
 encoder, or even all pictures passed to multiple encoders.
@@ -300,6 +311,27 @@ Structures allocated from the library should eventually be released::
 	 *  allocated by x265_picture_alloc() */
 	void x265_picture_free(x265_picture *);
 
+Frame rate modes
+=================
+
+x265 offers three different frame rate modes:
+- Constant frame rate (CFR, default)
+- Variable frame rate (VFR)
+- Fake VFR ("VFR-in-CFR"), exploiting soft-pulldown.
+
+CFR: the default mode, the frame rate is set by fpsNum/fpsDen.
+
+VFR-in-CFR: uses Pic Timing SEI picture structure marking (**picStruct**)
+to set the display duration of each pic in a CFR bitstream at fpsNum/fpsDen
+rate. Refer to the API PicStruct enumeration or ITU H.265 Table D.2.
+Requires setting **bEmitFrameFieldInfo**, else the picStruct is ignored.
+
+VFR: each picture specifies its own duration (**durationInTicks**). The
+encoder configuration must have the **bVfrFlag** set in this mode.
+The unit timebase (highest pic rate) is set via **fpsNum** and **fpsDen**.
+A single clock tick lasts fpsDen/fpsNum seconds.
+The pic duration only steers the picture bit budgeting. With HRD SEIs,
+it also sets its display duration through the Pic Timing SEI.
 
 Analysis Buffers
 ================

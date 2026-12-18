@@ -72,6 +72,7 @@
 #define NUM_INTRA_MODE 35
 
 #if defined(__GNUC__)
+#define X265_ASSUME_NO_ALIAS __restrict__
 #define ALIGN_VAR_4(T, var)  T var __attribute__((aligned(4)))
 #define ALIGN_VAR_8(T, var)  T var __attribute__((aligned(8)))
 #define ALIGN_VAR_16(T, var) T var __attribute__((aligned(16)))
@@ -83,6 +84,7 @@
 #endif
 #elif defined(_MSC_VER)
 
+#define X265_ASSUME_NO_ALIAS
 #define ALIGN_VAR_4(T, var)  __declspec(align(4)) T var
 #define ALIGN_VAR_8(T, var)  __declspec(align(8)) T var
 #define ALIGN_VAR_16(T, var) __declspec(align(16)) T var
@@ -90,6 +92,8 @@
 #define ALIGN_VAR_64(T, var) __declspec(align(64)) T var
 #define fseeko _fseeki64
 #define ftello _ftelli64
+#else
+#define X265_ASSUME_NO_ALIAS
 #endif // if defined(__GNUC__)
 #if HAVE_INT_TYPES_H
 #define __STDC_FORMAT_MACROS
@@ -225,7 +229,7 @@ typedef int16_t  coeff_t;      // transform coefficient
 #define X265_LOWRES_CU_SIZE   8
 #define X265_LOWRES_CU_BITS   3
 
-#define X265_MALLOC(type, count)    (type*)x265_malloc(sizeof(type) * (count))
+#define X265_MALLOC(type, count)    static_cast<type*>(x265_malloc(sizeof(type) * (count)))
 #define X265_FREE(ptr)              x265_free(ptr)
 #define X265_FREE_ZERO(ptr)         { x265_free(ptr); (ptr) = NULL; }
 #define CHECKED_MALLOC(var, type, count) \
@@ -325,6 +329,11 @@ typedef int16_t  coeff_t;      // transform coefficient
 
 #define MAX_NUM_REF_PICS            16 // max. number of pictures used for reference
 #define MAX_NUM_REF                 16 // max. number of entries in picture reference list
+
+/* --b-pyramid 2 builds the hierarchical B-pyramid unless temporal sub-layers (--temporal-layers
+ * greater than 2) define the mini-GOP */
+#define X265_HIERARCHICAL_BPYRAMID(param) ((param)->bBPyramid == X265_B_PYRAMID_HIERARCHICAL && (param)->bEnableTemporalSubLayers <= 2)
+
 #define MAX_NUM_SHORT_TERM_RPS      64 // max. number of short term reference picture set in SPS
 
 #define REF_NOT_VALID               -1
@@ -342,6 +351,9 @@ typedef int16_t  coeff_t;      // transform coefficient
 #define PIXEL_MAX ((1 << X265_DEPTH) - 1)
 
 #define INTEGRAL_PLANE_NUM          12 // 12 integral planes for 32x32, 32x24, 32x8, 24x32, 16x16, 16x12, 16x4, 12x16, 8x32, 8x8, 4x16 and 4x4.
+
+/* highest supported frame rate, in frames per second */
+#define MAX_FRAME_RATE 300
 
 #define NAL_TYPE_OVERHEAD 2
 #define START_CODE_OVERHEAD 3 

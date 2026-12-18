@@ -17,7 +17,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-X265_VERSION="${X265_VERSION:-4.2}"
+X265_VERSION="${X265_VERSION:-4.4}"
 X265_ROOT="${X265_ROOT:-$SCRIPT_DIR/thirdparty/x265}"
 # x265 moved to GitHub; the Bitbucket repo stopped at 4.2 and is now stale.
 # Releases: https://github.com/Multicorewareinc/x265/releases
@@ -53,6 +53,9 @@ if [ ! -f "$X265_ROOT/source/CMakeLists.txt" ]; then
     mkdir -p "$X265_ROOT"
     TARBALL="$(mktemp -t x265-XXXXXX.tar.gz)"
     curl -fL -o "$TARBALL" "$X265_URL"
+    if [ "$X265_VERSION" = 4.4 ]; then
+        echo "b33b181351b004994cc02a92b4d24f389c2d666caf5edb8a96a43422e0989aee  $TARBALL" | sha256sum -c -
+    fi
     tar -xzf "$TARBALL" -C "$X265_ROOT" --strip-components=1
     rm -f "$TARBALL"
     echo "  Extracted to $X265_ROOT"
@@ -61,7 +64,12 @@ else
 fi
 
 if [ -f "$X265_ROOT/x265Version.txt" ]; then
-    echo "  releasetag: $(awk -F': *' '/releasetag/{print $2}' "$X265_ROOT/x265Version.txt")"
+    tag=$(awk '/^releasetag:/{print $2}' "$X265_ROOT/x265Version.txt" | tr -d '\r')
+    if [ "$tag" != "$X265_VERSION" ]; then
+        echo "ERROR: expected x265 $X265_VERSION, found $tag in $X265_ROOT. Check X265_ROOT."
+        exit 1
+    fi
+    echo "  releasetag: $tag"
 fi
 echo ""
 

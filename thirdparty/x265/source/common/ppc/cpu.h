@@ -1,7 +1,7 @@
 /*****************************************************************************
- * Copyright (C) 2022-2023 MulticoreWare, Inc
+ * Copyright (C) 2026 MulticoreWare, Inc
  *
- * Authors: David Chen <david.chen@myais.com.cn>
+ * Authors: Brad Smith <brad@comstyle.com>
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -21,37 +21,19 @@
  * For more information, contact us at license @ x265.com.
  *****************************************************************************/
 
-// This file contains the macros written using NEON instruction set
-// that are also used by the SVE2 functions
+#ifndef X265_COMMON_PPC_CPU_H
+#define X265_COMMON_PPC_CPU_H
 
-.arch           armv8-a
+#include "x265.h"
 
-#ifdef __APPLE__
-.section __RODATA,__rodata
-#else
-.section .rodata
+static inline uint32_t ppc_cpu_detect()
+{
+    uint32_t flags = 0;
+
+#if HAVE_ALTIVEC
+    flags |= X265_CPU_ALTIVEC;
 #endif
+    return flags;
+}
 
-.align 4
-
-.macro ssimDist_start
-    movi            v0.16b, #0
-    movi            v1.16b, #0
-.endm
-
-.macro ssimDist_end
-    uaddlv          d0, v0.4s
-    uaddlv          d1, v1.4s
-    str             d0, [x6]
-    str             d1, [x4]
-.endm
-
-.macro normFact_start
-    movi            v0.16b, #0
-.endm
-
-.macro normFact_end
-    uaddlv          d0, v0.4s
-    str             d0, [x3]
-.endm
-
+#endif // ifndef X265_COMMON_PPC_CPU_H

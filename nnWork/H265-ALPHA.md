@@ -19,20 +19,14 @@ Support de l'alpha HEVC via un **x265 buildé maison** (`ENABLE_ALPHA=ON`, multi
 ./build-msys-shared.sh
 ```
 
-Source x265 vendorisée dans `thirdparty/x265` (4.2). Pour changer de version :
-`X265_VERSION=4.3 ./build-msys-prepare-x265-with-alpha.sh` (télécharge si absente).
+La branche 9 utilise [x265 4.4](https://github.com/Multicorewareinc/x265/releases/tag/4.4)
+dans `thirdparty/x265` (révision `67a3a66`, `X265_BUILD 224`). La DLL associée
+exporte `x265_api_get_224`. Toujours recopier le jeu complet de DLL après
+recompilation, y compris `libx265.dll` et `avcodec-63.dll`.
 
-> 📌 **Où trouver les versions à jour** :
-> <https://github.com/Multicorewareinc/x265/releases>
->
-> x265 a migré sur GitHub. Le Bitbucket historique
-> (`bitbucket.org/multicoreware/x265_git`) **s'arrête à la 4.2** et n'est plus
-> alimenté — ne pas s'y fier pour juger de la dernière version. Le script
-> télécharge l'asset `x265_<version>.tar.gz` de la release GitHub, qui a la
-> même arborescence que les anciens tarballs Bitbucket.
->
-> État des versions : 4.2 = `X265_BUILD 216` (vendorisée ici),
-> **4.3 = `X265_BUILD 217`**, publiée le 31/07/2026.
+Le script vérifie la version présente dans `x265Version.txt`. Pour compiler
+une autre version, indiquer à la fois `X265_VERSION` et un `X265_ROOT` dédié.
+Un dossier vide déclenche le téléchargement depuis la release GitHub.
 
 Côté MSVC : `build-msvc-x265.bat` produit la même chose en statique. Note que
 `build-msvc.sh` **n'active pas** libx265 — cette build est décode-only pour Unity.
@@ -266,7 +260,7 @@ problème invisible tant qu'on ne déploie pas.
 
 ## Notes
 
-- x265 utilisé : **4.2** (`X265_BUILD 216`), multilib 8+10+12, shared dans
+- x265 utilisé sur la branche 9 **4.4** (`X265_BUILD 224`), multilib 8+10+12, shared dans
   `/mingw64`, source dans `thirdparty/x265`.
 - La 4.2 exporte `ENABLE_ALPHA` dans `x265_config.h` (pas la 4.1), ce qui rend
   `MAX_LAYERS` cohérent entre FFmpeg et la bibliothèque.

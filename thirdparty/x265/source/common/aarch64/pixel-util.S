@@ -24,7 +24,6 @@
  *****************************************************************************/
 
 #include "asm.S"
-#include "pixel-util-common.S"
 
 #ifdef __APPLE__
 .section __RODATA,__rodata
@@ -324,60 +323,92 @@ endfunc
 /***** dequant_scaling*****/
 // void dequant_scaling_c(const int16_t* quantCoef, const int32_t* deQuantCoef, int16_t* coef, int num, int per, int shift)
 function PFX(dequant_scaling_neon)
-    add             x5, x5, #4              // shift + 4
-    lsr             x3, x3, #3              // num / 8
-    cmp             x5, x4
-    blt             .dequant_skip
+    add             w5, w5, #4
+    lsr             w3, w3, #4
+    cmp             w5, w4
+    ble             .dequant_scaling_neon_ls
 
-    mov             x12, #1
-    sub             x6, x5, x4          // shift - per
-    sub             x6, x6, #1          // shift - per - 1
-    lsl             x6, x12, x6         // 1 << shift - per - 1 (add)
-    dup             v0.4s, w6
-    sub             x7, x4, x5          // per - shift
-    dup             v3.4s, w7
+    mov             w12, #1
+    sub             w6, w5, w4
+    sub             w7, w6, #1
+    lsl             w7, w12, w7
+    dup             v4.4s, w7
+    sub             w8, w4, w5
+    dup             v5.4s, w8
 
-.dequant_loop1:
-    ld1             {v19.8h}, [x0], #16 // quantCoef
-    ld1             {v2.4s}, [x1], #16  // deQuantCoef
-    ld1             {v20.4s}, [x1], #16
-    sub             x3, x3, #1
-    sxtl            v1.4s, v19.4h
-    sxtl2           v19.4s, v19.8h
-
-    mul             v1.4s, v1.4s, v2.4s // quantCoef * deQuantCoef
-    mul             v19.4s, v19.4s, v20.4s
-    add             v1.4s, v1.4s, v0.4s // quantCoef * deQuantCoef + add
-    add             v19.4s, v19.4s, v0.4s
-
-    sshl            v1.4s, v1.4s, v3.4s
-    sshl            v19.4s, v19.4s, v3.4s
-    sqxtn           v16.4h, v1.4s       // x265_clip3
+.dequant_scaling_neon_rs_loop:
+    ld1             {v16.8h, v17.8h}, [x0], #32
+    ld1             {v0.4s, v1.4s, v2.4s, v3.4s}, [x1], #64
+    sub             w3, w3, #1
+    sxtl            v18.4s, v16.4h
+    sxtl2           v19.4s, v16.8h
+    sxtl            v20.4s, v17.4h
+    sxtl2           v21.4s, v17.8h
+    mul             v18.4s, v18.4s, v0.4s
+    mul             v19.4s, v19.4s, v1.4s
+    mul             v20.4s, v20.4s, v2.4s
+    mul             v21.4s, v21.4s, v3.4s
+    add             v18.4s, v18.4s, v4.4s
+    add             v19.4s, v19.4s, v4.4s
+    add             v20.4s, v20.4s, v4.4s
+    add             v21.4s, v21.4s, v4.4s
+    sshl            v18.4s, v18.4s, v5.4s
+    sshl            v19.4s, v19.4s, v5.4s
+    sshl            v20.4s, v20.4s, v5.4s
+    sshl            v21.4s, v21.4s, v5.4s
+    sqxtn           v16.4h, v18.4s
     sqxtn2          v16.8h, v19.4s
-    st1             {v16.8h}, [x2], #16
-    cbnz            x3, .dequant_loop1
+    sqxtn           v17.4h, v20.4s
+    sqxtn2          v17.8h, v21.4s
+    st1             {v16.8h, v17.8h}, [x2], #32
+    cbnz            w3, .dequant_scaling_neon_rs_loop
     ret
 
-.dequant_skip:
-    sub             x6, x4, x5          // per - shift
-    dup             v0.8h, w6
+.dequant_scaling_neon_ls:
+    sub             w6, w4, w5
+    cbz             w6, .dequant_scaling_neon_ls0_loop
+    dup             v4.8h, w6
 
-.dequant_loop2:
-    ld1             {v19.8h}, [x0], #16 // quantCoef
-    ld1             {v2.4s}, [x1], #16  // deQuantCoef
-    ld1             {v20.4s}, [x1], #16
-    sub             x3, x3, #1
-    sxtl            v1.4s, v19.4h
-    sxtl2           v19.4s, v19.8h
-
-    mul             v1.4s, v1.4s, v2.4s // quantCoef * deQuantCoef
-    mul             v19.4s, v19.4s, v20.4s
-    sqxtn           v16.4h, v1.4s       // x265_clip3
+.dequant_scaling_neon_ls_loop:
+    ld1             {v16.8h, v17.8h}, [x0], #32
+    ld1             {v0.4s, v1.4s, v2.4s, v3.4s}, [x1], #64
+    sub             w3, w3, #1
+    sxtl            v18.4s, v16.4h
+    sxtl2           v19.4s, v16.8h
+    sxtl            v20.4s, v17.4h
+    sxtl2           v21.4s, v17.8h
+    mul             v18.4s, v18.4s, v0.4s
+    mul             v19.4s, v19.4s, v1.4s
+    mul             v20.4s, v20.4s, v2.4s
+    mul             v21.4s, v21.4s, v3.4s
+    sqxtn           v16.4h, v18.4s
     sqxtn2          v16.8h, v19.4s
+    sqxtn           v17.4h, v20.4s
+    sqxtn2          v17.8h, v21.4s
+    sqshl           v16.8h, v16.8h, v4.8h
+    sqshl           v17.8h, v17.8h, v4.8h
+    st1             {v16.8h, v17.8h}, [x2], #32
+    cbnz            w3, .dequant_scaling_neon_ls_loop
+    ret
 
-    sqshl           v16.8h, v16.8h, v0.8h // coefQ << per - shift
-    st1             {v16.8h}, [x2], #16
-    cbnz            x3, .dequant_loop2
+.dequant_scaling_neon_ls0_loop:
+    ld1             {v16.8h, v17.8h}, [x0], #32
+    ld1             {v0.4s, v1.4s, v2.4s, v3.4s}, [x1], #64
+    sub             w3, w3, #1
+    sxtl            v18.4s, v16.4h
+    sxtl2           v19.4s, v16.8h
+    sxtl            v20.4s, v17.4h
+    sxtl2           v21.4s, v17.8h
+    mul             v18.4s, v18.4s, v0.4s
+    mul             v19.4s, v19.4s, v1.4s
+    mul             v20.4s, v20.4s, v2.4s
+    mul             v21.4s, v21.4s, v3.4s
+    sqxtn           v16.4h, v18.4s
+    sqxtn2          v16.8h, v19.4s
+    sqxtn           v17.4h, v20.4s
+    sqxtn2          v17.8h, v21.4s
+    st1             {v16.8h, v17.8h}, [x2], #32
+    cbnz            w3, .dequant_scaling_neon_ls0_loop
     ret
 endfunc
 
@@ -517,21 +548,29 @@ function PFX(quant_neon)
     sshl            v17.4s, v26.4s, v2.4s
     st1             {v16.4s, v17.4s}, [x2], #32
 
-    // numsig
-    uzp1            v7.8h, v7.8h, v27.8h
-    cmeq            v16.8h, v7.8h, #0
-    add             v4.8h, v4.8h, v16.8h
+    // numsig (before narrowing)
+    cmeq            v16.4s, v7.4s, #0
+    cmeq            v17.4s, v27.4s, #0
+    add             v4.4s, v4.4s, v16.4s
+    add             v4.4s, v4.4s, v17.4s
 
     // level *= sign
     cmlt            v5.8h, v18.8h, #0
-    eor             v16.16b, v7.16b, v5.16b
-    sub             v5.8h, v16.8h, v5.8h
+    sxtl            v16.4s, v5.4h
+    sxtl2           v17.4s, v5.8h
+    eor             v7.16b, v7.16b, v16.16b
+    eor             v27.16b, v27.16b, v17.16b
+    sub             v7.4s, v7.4s, v16.4s
+    sub             v27.4s, v27.4s, v17.4s
+    // signed saturation
+    sqxtn           v5.4h, v7.4s
+    sqxtn2          v5.8h, v27.4s
     st1             {v5.8h}, [x3], #16
 
     subs            w7, w7, #1
     b.ne            .Loop_quant
 
-    saddlv          s4, v4.8h
+    addv            s4, v4.4s
     fmov            w9, s4
     add             w0, w6, w9
     ret
@@ -563,225 +602,31 @@ function PFX(nquant_neon)
     sshl            v19.4s, v19.4s, v0.4s  // v20 = level =(tmplevel+add) >> qbits
     sshl            v20.4s, v20.4s, v0.4s  // v21 = level =(tmplevel+add) >> qbits
 
-    // numsig
-    uzp1            v19.8h, v19.8h, v20.8h
-    cmeq            v20.8h, v19.8h, #0
-    add             v4.8h, v4.8h, v20.8h
+    // numsig (before narrowing)
+    cmeq            v17.4s, v19.4s, #0
+    cmeq            v18.4s, v20.4s, #0
+    add             v4.4s, v4.4s, v17.4s
+    add             v4.4s, v4.4s, v18.4s
 
     // level *= sign
     cmlt            v16.8h, v16.8h, #0
-    eor             v19.16b, v19.16b, v16.16b
-    sub             v19.8h, v19.8h, v16.8h
+    sxtl            v17.4s, v16.4h
+    sxtl2           v18.4s, v16.8h
+    eor             v19.16b, v19.16b, v17.16b
+    eor             v20.16b, v20.16b, v18.16b
+    sub             v19.4s, v19.4s, v17.4s
+    sub             v20.4s, v20.4s, v18.4s
+    // saturate before abs
+    sqxtn           v19.4h, v19.4s
+    sqxtn2          v19.8h, v20.4s
     abs             v19.8h, v19.8h
     st1             {v19.8h}, [x2], #16
 
     cbnz            w6, .Loop_nquant
 
-    saddlv          s4, v4.8h
+    addv            s4, v4.4s
     fmov            w9, s4
     add             w0, w5, w9
-    ret
-endfunc
-
-// void ssimDist_c(const pixel* fenc, uint32_t fStride, const pixel* recon, intptr_t rstride, uint64_t *ssBlock, int shift, uint64_t *ac_k)
-.macro ssimDist_1  v4 v5
-    sub             v20.8h, \v4\().8h, \v5\().8h
-    smull           v16.4s, \v4\().4h, \v4\().4h
-    smull2          v17.4s, \v4\().8h, \v4\().8h
-    smull           v18.4s, v20.4h, v20.4h
-    smull2          v19.4s, v20.8h, v20.8h
-    add             v0.4s, v0.4s, v16.4s
-    add             v0.4s, v0.4s, v17.4s
-    add             v1.4s, v1.4s, v18.4s
-    add             v1.4s, v1.4s, v19.4s
-.endm
-
-function PFX(ssimDist4_neon)
-    ssimDist_start
-.rept 4
-    ld1             {v4.s}[0], [x0], x1
-    ld1             {v5.s}[0], [x2], x3
-    uxtl            v4.8h, v4.8b
-    uxtl            v5.8h, v5.8b
-    sub             v2.4h, v4.4h, v5.4h
-    smull           v3.4s, v4.4h, v4.4h
-    smull           v2.4s, v2.4h, v2.4h
-    add             v0.4s, v0.4s, v3.4s
-    add             v1.4s, v1.4s, v2.4s
-.endr
-    ssimDist_end
-    ret
-endfunc
-
-function PFX(ssimDist8_neon)
-    ssimDist_start
-.rept 8
-    ld1             {v4.8b}, [x0], x1
-    ld1             {v5.8b}, [x2], x3
-    uxtl            v4.8h, v4.8b
-    uxtl            v5.8h, v5.8b
-    ssimDist_1      v4, v5
-.endr
-    ssimDist_end
-    ret
-endfunc
-
-function PFX(ssimDist16_neon)
-    mov w12, #16
-    ssimDist_start
-.Loop_ssimDist16:
-    sub             w12, w12, #1
-    ld1             {v4.16b}, [x0], x1
-    ld1             {v5.16b}, [x2], x3
-    uxtl            v6.8h, v4.8b
-    uxtl            v7.8h, v5.8b
-    uxtl2           v4.8h, v4.16b
-    uxtl2           v5.8h, v5.16b
-    ssimDist_1      v6, v7
-    ssimDist_1      v4, v5
-    cbnz            w12, .Loop_ssimDist16
-    ssimDist_end
-    ret
-endfunc
-
-function PFX(ssimDist32_neon)
-    mov w12, #32
-    ssimDist_start
-.Loop_ssimDist32:
-    sub             w12, w12, #1
-    ld1             {v4.16b-v5.16b}, [x0], x1
-    ld1             {v6.16b-v7.16b}, [x2], x3
-    uxtl            v21.8h, v4.8b
-    uxtl            v22.8h, v6.8b
-    uxtl            v23.8h, v5.8b
-    uxtl            v24.8h, v7.8b
-    uxtl2           v25.8h, v4.16b
-    uxtl2           v26.8h, v6.16b
-    uxtl2           v27.8h, v5.16b
-    uxtl2           v28.8h, v7.16b
-    ssimDist_1      v21, v22
-    ssimDist_1      v23, v24
-    ssimDist_1      v25, v26
-    ssimDist_1      v27, v28
-    cbnz            w12, .Loop_ssimDist32
-    ssimDist_end
-    ret
-endfunc
-
-function PFX(ssimDist64_neon)
-    mov w12, #64
-    ssimDist_start
-.Loop_ssimDist64:
-    sub             w12, w12, #1
-    ld1             {v4.16b-v7.16b}, [x0], x1
-    ld1             {v16.16b-v19.16b}, [x2], x3
-    uxtl            v21.8h, v4.8b
-    uxtl            v22.8h, v16.8b
-    uxtl            v23.8h, v5.8b
-    uxtl            v24.8h, v17.8b
-    uxtl2           v25.8h, v4.16b
-    uxtl2           v26.8h, v16.16b
-    uxtl2           v27.8h, v5.16b
-    uxtl2           v28.8h, v17.16b
-    ssimDist_1      v21, v22
-    ssimDist_1      v23, v24
-    ssimDist_1      v25, v26
-    ssimDist_1      v27, v28
-    uxtl            v21.8h, v6.8b
-    uxtl            v22.8h, v18.8b
-    uxtl            v23.8h, v7.8b
-    uxtl            v24.8h, v19.8b
-    uxtl2           v25.8h, v6.16b
-    uxtl2           v26.8h, v18.16b
-    uxtl2           v27.8h, v7.16b
-    uxtl2           v28.8h, v19.16b
-    ssimDist_1      v21, v22
-    ssimDist_1      v23, v24
-    ssimDist_1      v25, v26
-    ssimDist_1      v27, v28
-    cbnz            w12, .Loop_ssimDist64
-    ssimDist_end
-    ret
-endfunc
-
-// void normFact_c(const pixel* src, uint32_t blockSize, int shift, uint64_t *z_k)
-
-.macro normFact_1  v4
-    smull           v16.4s, \v4\().4h, \v4\().4h
-    smull2          v17.4s, \v4\().8h, \v4\().8h
-    add             v0.4s, v0.4s, v16.4s
-    add             v0.4s, v0.4s, v17.4s
-.endm
-
-function PFX(normFact8_neon)
-    normFact_start
-.rept 8
-    ld1             {v4.8b}, [x0], x1
-    uxtl            v4.8h, v4.8b
-    normFact_1      v4
-.endr
-    normFact_end
-    ret
-endfunc
-
-function PFX(normFact16_neon)
-    mov w12, #16
-    normFact_start
-.Loop_normFact16:
-    sub             w12, w12, #1
-    ld1             {v4.16b}, [x0], x1
-    uxtl            v5.8h, v4.8b
-    uxtl2           v4.8h, v4.16b
-    normFact_1      v5
-    normFact_1      v4
-    cbnz            w12, .Loop_normFact16
-    normFact_end
-    ret
-endfunc
-
-function PFX(normFact32_neon)
-    mov w12, #32
-    normFact_start
-.Loop_normFact32:
-    sub             w12, w12, #1
-    ld1             {v4.16b-v5.16b}, [x0], x1
-    uxtl            v6.8h, v4.8b
-    uxtl2           v4.8h, v4.16b
-    uxtl            v7.8h, v5.8b
-    uxtl2           v5.8h, v5.16b
-    normFact_1      v4
-    normFact_1      v5
-    normFact_1      v6
-    normFact_1      v7
-    cbnz            w12, .Loop_normFact32
-    normFact_end
-    ret
-endfunc
-
-function PFX(normFact64_neon)
-    mov w12, #64
-    normFact_start
-.Loop_normFact64:
-    sub             w12, w12, #1
-    ld1             {v4.16b-v7.16b}, [x0], x1
-    uxtl            v26.8h, v4.8b
-    uxtl2           v24.8h, v4.16b
-    uxtl            v27.8h, v5.8b
-    uxtl2           v25.8h, v5.16b
-    normFact_1      v24
-    normFact_1      v25
-    normFact_1      v26
-    normFact_1      v27
-    uxtl            v26.8h, v6.8b
-    uxtl2           v24.8h, v6.16b
-    uxtl            v27.8h, v7.8b
-    uxtl2           v25.8h, v7.16b
-    normFact_1      v24
-    normFact_1      v25
-    normFact_1      v26
-    normFact_1      v27
-    cbnz            w12, .Loop_normFact64
-    normFact_end
     ret
 endfunc
 
@@ -796,7 +641,7 @@ endfunc
 //     const int trSize)          // x7
 function PFX(scanPosLast_neon)
     // Convert unit of trSize stride from elements (int16) to bytes.
-    add             x7, x7, x7
+    lsl             w7, w7, #1
 
     // Load scan table and convert to bytes.
     ldp             q0, q1, [x6]
@@ -886,7 +731,7 @@ endfunc
 //    intptr_t trSize,       // x2
 //    uint16_t *absCoeff,    // x3
 //    uint8_t *tabSigCtx,    // x4
-//    uint16_t scanFlagMask, // x5
+//    uint32_t scanFlagMask, // x5
 //    uint8_t *baseCtx,      // x6
 //    int offset,            // x7
 //    int scanPosSigOff,     // sp
@@ -966,7 +811,7 @@ function PFX(costCoeffNxN_neon)
     fmov            w14, s1               // x14 = ctxSig
     uxtb            w14, w14
     ubfx            w11, w5, #0, #1       // x11 = sig
-    lsr             x5, x5, #1
+    lsr             w5, w5, #1
     add             x4, x4, x11           // numNonZero += sig
     ext             v1.16b, v1.16b, v31.16b, #1
     ext             v2.16b, v2.16b, v3.16b, #2
@@ -989,8 +834,7 @@ function PFX(costCoeffNxN_neon)
     add             x4, x4, x15
     str             h2, [x13]              // absCoeff[numNonZero] = tmpCoeff[blkPos]
 
-    ldr             x9, [sp, #STACK_ARG_OFFSET(1)]           // subPosBase
-    uxth            w9, w9
+    ldr             w9, [sp, #STACK_ARG_OFFSET(1)]           // subPosBase
     cmp             w9, #0
     cset            x2, eq
     add             x4, x4, x2

@@ -37,9 +37,14 @@
 #include "slicetype.h"
 #include "frameencoder.h"
 #include "ratecontrol.h"
+#ifdef ENABLE_MLCTUPRED
+#include "mlctu.h"
+#endif
 #include "dpb.h"
+#include "level.h"
 #include "nal.h"
 #include "threadedme.h"
+#include "ratecontrol.h"
 
 #include "x265.h"
 
@@ -49,6 +54,7 @@
 
 namespace X265_NS {
 const char g_sliceTypeToChar[] = {'B', 'P', 'I'};
+const uint8_t g_deltaToDivisor[PIC_STRUCT_COUNT] = {1, 1, 1, 2, 2, 3, 3, 2, 3, 1, 1, 1, 1};
 
 /* Dolby Vision profile specific settings */
 typedef struct
@@ -127,6 +133,12 @@ Encoder::Encoder()
     m_reconfigureRc = false;
     m_encodedFrameNum = 0;
     m_pocLast = -1;
+    m_sourcePocNext = 0;
+    m_firstPts = 0;
+    m_clockTickCount = 0;
+    m_lastPirCpbDelay = 0;
+    m_bframeDelayTime = 0;
+    memset(m_prevReorderedPts, 0, sizeof(m_prevReorderedPts));
     m_curEncoder = 0;
     m_numLumaWPFrames = 0;
     m_numChromaWPFrames = 0;
@@ -135,12 +147,17 @@ Encoder::Encoder()
     m_lookahead = NULL;
     m_threadedME = NULL;
     m_rateControl = NULL;
+#ifdef ENABLE_MLCTUPRED
+    m_MLCTUPredictor = NULL;
+    m_mlThreadPool = NULL;
+#endif
     m_dpb = NULL;
     m_numDelayedPic = 0;
     m_outputCount = 0;
     m_param = NULL;
     m_latestParam = NULL;
     m_threadPool = NULL;
+    m_numTmePools = 0;
     m_analysisFileIn = NULL;
     m_analysisFileOut = NULL;
     m_filmGrainIn = NULL;
@@ -212,9 +229,6 @@ void Encoder::create()
             framesize += (stride * (p->sourceHeight >> x265_cli_csps[p->internalCsp].height[i]));
         }
 
-        //Sets the picture structure and emits it in the picture timing SEI message
-        m_param->pictureStructure = 0; 
-
         for (uint32_t i = 0; i < DUP_BUFFER; i++)
         {
             m_dupBuffer[i] = (AdaptiveFrameDuplication*)x265_malloc(sizeof(AdaptiveFrameDuplication));
@@ -262,6 +276,10 @@ void Encoder::create()
         p->frameNumThreads = 1;
     }
 
+    /* Like x264, --tune psnr/ssim optimize luma metrics, so chroma distortion is not up-weighted.
+     * Resolved here because p->tune is not owned by the encoder and may not outlive this call */
+    m_bChromaDistWeight = !(p->tune && (!strcmp(p->tune, "psnr") || !strcmp(p->tune, "ssim")));
+
     bool allowPools = !strlen(p->numaPools) || strcmp(p->numaPools, "none");
 
     // Trim the thread pool if --wpp, --pme, and --pmode are disabled
@@ -270,7 +288,7 @@ void Encoder::create()
 
     m_numPools = 0;
     if (allowPools)
-        m_threadPool = ThreadPool::allocThreadPools(p, m_numPools, 0);
+        m_threadPool = ThreadPool::allocThreadPools(p, m_numPools, m_numTmePools, 0);
     else
     {
         if (!p->frameNumThreads)
@@ -300,23 +318,6 @@ void Encoder::create()
         p->bThreadedME = 0;
     }
 
-    x265_log(p, X265_LOG_INFO, "Slices                              : %d\n", p->maxSlices);
-
-    char buf[128];
-    int len = 0;
-    if (p->bEnableWavefront)
-        len += snprintf(buf + len, sizeof(buf) - len, "wpp(%d rows)", rows);
-    if (p->bDistributeModeAnalysis)
-        len += snprintf(buf + len,  sizeof(buf) - len, "%spmode", len ? "+" : "");
-    if (p->bDistributeMotionEstimation)
-        len += snprintf(buf + len, sizeof(buf) - len, "%spme ", len ? "+" : "");
-    if (p->bThreadedME)
-        len += snprintf(buf + len, sizeof(buf) - len, "%sthreaded-me", len ? "+": "");
-    if (!len)
-        strcpy(buf, "none");
-
-    x265_log(p, X265_LOG_INFO, "frame threads / pool features       : %d / %s\n", p->frameNumThreads, buf);
-
     for (int i = 0; i < m_param->frameNumThreads; i++)
     {
         m_frameEncoder[i] = new FrameEncoder;
@@ -333,19 +334,20 @@ void Encoder::create()
         // First threadpool belongs to ThreadedME, if the feature is enabled
         if (p->bThreadedME)
         {
-            m_threadedME->m_pool = &m_threadPool[0];
-            m_threadedME->m_jpId = 0;
-
-            m_threadPool[0].m_numProviders = 1;
-            m_threadPool[0].m_jpTable[m_threadedME->m_jpId] = m_threadedME;
+            if (!m_threadedME->bindPools(m_threadPool, m_numTmePools))
+            {
+                x265_log(p, X265_LOG_ERROR, "Failed to bind ThreadedME worker pools\n");
+                m_aborted = true;
+                return;
+            }
         }
 
-        int numFrameThreadPools = (!m_param->bThreadedME) ? m_numPools : m_numPools - 1;
+        int numFrameThreadPools = m_numPools - m_numTmePools;
 
         for (int i = 0; i < m_param->frameNumThreads; i++)
         {
             // Since first pool belongs to ThreadedME
-            int pool = static_cast<int>(p->bThreadedME) + i % numFrameThreadPools;
+            int pool = m_numTmePools + i % numFrameThreadPools;
             m_frameEncoder[i]->m_pool = &m_threadPool[pool];
             m_frameEncoder[i]->m_jpId = m_threadPool[pool].m_numProviders++;
             m_threadPool[pool].m_jpTable[m_frameEncoder[i]->m_jpId] = m_frameEncoder[i];
@@ -374,24 +376,42 @@ void Encoder::create()
         m_scalingList.setDefaultScalingList();
     else if (m_scalingList.parseScalingList(m_param->scalingLists))
         m_aborted = true;
-    int pools = m_numPools;
+
+    int lookaheadPools = m_numPools;
     ThreadPool* lookAheadThreadPool = 0;
     if (m_param->lookaheadThreads > 0)
     {
-        lookAheadThreadPool = ThreadPool::allocThreadPools(p, pools, 1);
+        int lookaheadTmePools = 0;
+        lookAheadThreadPool = ThreadPool::allocThreadPools(p, lookaheadPools, lookaheadTmePools, 1);
     }
     else
-        lookAheadThreadPool = (!m_param->bThreadedME) ? m_threadPool : &m_threadPool[1];
-    m_lookahead = new Lookahead(m_param, lookAheadThreadPool);
-    if (pools)
+        lookAheadThreadPool = m_threadPool ? &m_threadPool[m_numTmePools] : NULL;
+    m_lookahead = new Lookahead(m_param, lookAheadThreadPool, &m_sps);
+    m_lookahead->m_numPools = lookaheadPools;
+    if (lookaheadPools)
     {
         m_lookahead->m_jpId = lookAheadThreadPool[0].m_numProviders++;
         lookAheadThreadPool[0].m_jpTable[m_lookahead->m_jpId] = m_lookahead;
     }
     if (m_param->lookaheadThreads > 0)
-        for (int i = 0; i < pools; i++)
+        for (int i = 0; i < lookaheadPools; i++)
             lookAheadThreadPool[i].start();
-    m_lookahead->m_numPools = pools;
+
+    char buf[128];
+    int len = 0;
+    if (p->bEnableWavefront)
+        len += snprintf(buf + len, sizeof(buf) - len, "wpp(%d rows)", rows);
+    if (p->bDistributeModeAnalysis)
+        len += snprintf(buf + len,  sizeof(buf) - len, "%spmode", len ? " + " : "");
+    if (p->bDistributeMotionEstimation)
+        len += snprintf(buf + len, sizeof(buf) - len, "%spme", len ? " + " : "");
+    if (p->bThreadedME)
+        len += snprintf(buf + len, sizeof(buf) - len, "%sthreaded-me(%d workers)", len ? " + ": "", p->tmeNumThreads);
+    if (!len)
+        strcpy(buf, "none");
+
+    x265_log(p, X265_LOG_INFO, "frame threads / pool features       : %d / %s\n", p->frameNumThreads, buf);
+
     m_dpb = new DPB(m_param);
 
     if (p->bThreadedME)
@@ -420,7 +440,7 @@ void Encoder::create()
     initVPS(&m_vps);
     initSPS(&m_sps);
     initPPS(&m_pps);
-   
+
     if (m_param->rc.vbvBufferSize)
     {
         m_offsetEmergency = (uint16_t(*)[MAX_NUM_TR_CATEGORIES][MAX_NUM_TR_COEFFS])X265_MALLOC(uint16_t, MAX_NUM_TR_CATEGORIES * MAX_NUM_TR_COEFFS * (QP_MAX_MAX - QP_MAX_SPEC));
@@ -521,6 +541,50 @@ void Encoder::create()
         m_aborted = true;
     if (!m_lookahead->create())
         m_aborted = true;
+
+#ifdef ENABLE_MLCTUPRED
+    if (m_param->bEnableMLCTUPred)
+    {
+        m_MLCTUPredictor = new MLCTUPredictor(m_param);
+        if (!m_MLCTUPredictor->init())
+        {
+            x265_log(m_param, X265_LOG_WARNING,
+                     "ML CTU pred: init failed, feature disabled\n");
+            delete m_MLCTUPredictor;
+            m_MLCTUPredictor = NULL;
+            m_param->bEnableMLCTUPred = 0;
+        }
+        else
+        {
+            int numNodes = ThreadPool::getNumaNodeCount();
+            uint64_t mlNodeMask = 0;
+            for (int ni = 0; ni < numNodes; ni++)
+                mlNodeMask |= ((uint64_t)1 << ni);
+
+            /* One worker per concurrent frame inference */
+            const int mlThreads = X265_MIN(m_param->frameNumThreads, MAX_POOL_THREADS);
+            m_mlThreadPool = new ThreadPool();
+            if (!m_mlThreadPool->create(mlThreads, 1, mlNodeMask))
+            {
+                x265_log(m_param, X265_LOG_WARNING,
+                         "ML CTU pred: failed to create ML thread pool, "
+                         "falling back to synchronous inference\n");
+                delete m_mlThreadPool;
+                m_mlThreadPool = NULL;
+            }
+            else
+            {
+                m_MLCTUPredictor->m_pool = m_mlThreadPool;
+                m_MLCTUPredictor->m_jpId = m_mlThreadPool->m_numProviders++;
+                m_mlThreadPool->m_jpTable[m_MLCTUPredictor->m_jpId] = m_MLCTUPredictor;
+                m_mlThreadPool->start();
+                x265_log(m_param, X265_LOG_DEBUG,
+                         "ML CTU pred: async thread pool started (%d threads)\n",
+                         mlThreads);
+            }
+        }
+    }
+#endif
 
     initRefIdx();
 
@@ -635,9 +699,6 @@ void Encoder::stopJobs()
     if (m_lookahead)
         m_lookahead->stopJobs();
 
-    if (m_threadedME)
-        m_threadedME->stopJobs();
-
     for (int i = 0; i < m_param->frameNumThreads; i++)
     {
         if (m_frameEncoder[i])
@@ -648,6 +709,9 @@ void Encoder::stopJobs()
             m_frameEncoder[i]->stop();
         }
     }
+
+    if (m_threadedME)
+        m_threadedME->stopJobs();
 
     if (m_threadPool)
     {
@@ -754,7 +818,6 @@ int Encoder::setAnalysisDataAfterZScan(x265_analysis_data *analysis_data, Frame*
                 memcpy(&(intraData)->depth[cuPos], &(srcIntraData)->depth[mbIndex * 16], 16);
                 memcpy(&(intraData)->chromaModes[cuPos], &(srcIntraData)->chromaModes[mbIndex * 16], 16);
                 memcpy(&(intraData)->partSizes[cuPos], &(srcIntraData)->partSizes[mbIndex * 16], 16);
-                memcpy(&(intraData)->partSizes[cuPos], &(srcIntraData)->partSizes[mbIndex * 16], 16);
             }
         }
         memcpy(&(intraData)->modes, (srcIntraData)->modes, curFrame->m_analysisData.numPartitions * analysis_data->numCUsInFrame);
@@ -850,7 +913,6 @@ int Encoder::setAnalysisData(x265_analysis_data *analysis_data, int poc, uint32_
                     int bytes = curFrame->m_analysisData.numPartitions >> ((intraData)->depth[d] * 2);
                     memset(&(currIntraData)->depth[count], (intraData)->depth[d], bytes);
                     memset(&(currIntraData)->chromaModes[count], (intraData)->chromaModes[d], bytes);
-                    memset(&(currIntraData)->partSizes[count], (intraData)->partSizes[d], bytes);
                     memset(&(currIntraData)->partSizes[count], (intraData)->partSizes[d], bytes);
                     count += bytes;
                 }
@@ -999,6 +1061,20 @@ void Encoder::destroy()
         delete m_rateControl;
     }
 
+#ifdef ENABLE_MLCTUPRED
+    if (m_mlThreadPool)
+    {
+        m_mlThreadPool->stopWorkers();
+        delete m_mlThreadPool;
+        m_mlThreadPool = NULL;
+    }
+    if (m_MLCTUPredictor)
+    {
+        delete m_MLCTUPredictor;
+        m_MLCTUPredictor = NULL;
+    }
+#endif
+
     X265_FREE(m_offsetEmergency);
 
     if (m_analysisFileIn)
@@ -1053,10 +1129,12 @@ void Encoder::updateVbvPlan(RateControl* rc)
         FrameEncoder *encoder = m_frameEncoder[i];
         if (encoder->m_rce.isActive && encoder->m_rce.poc != rc->m_curSlice->m_poc)
         {
-            int64_t bits = m_param->rc.bEnableConstVbv ? (int64_t)encoder->m_rce.frameSizePlanned : (int64_t)X265_MAX(encoder->m_rce.frameSizeEstimated, encoder->m_rce.frameSizePlanned);
+            double frameSizeEst = encoder->m_rce.frameSizeEstimated;
+            double frameSizePlan = encoder->m_rce.frameSizePlanned;
+            int64_t bits = m_param->rc.bEnableConstVbv ? (int64_t)frameSizePlan : (int64_t)X265_MAX(frameSizeEst, frameSizePlan);
             rc->m_bufferFill -= bits;
             rc->m_bufferFill = X265_MAX(rc->m_bufferFill, 0);
-            rc->m_bufferFill += encoder->m_rce.bufferRate;
+            rc->m_bufferFill += encoder->m_rce.bufferRate * encoder->m_rce.cpbDuration;
             rc->m_bufferFill = X265_MIN(rc->m_bufferFill, rc->m_bufferSize);
             if (rc->m_2pass)
                 rc->m_predictedBits += bits;
@@ -1069,9 +1147,13 @@ void Encoder::calcRefreshInterval(Frame* frameEnc)
     Slice* slice = frameEnc->m_encData->m_slice;
     uint32_t numBlocksInRow = slice->m_sps->numCuInWidth;
     FrameData::PeriodicIR* pir = &frameEnc->m_encData->m_pir;
+
+    const uint32_t lastCpbDelay = frameEnc->m_cpbDelay;
+    frameEnc->m_cpbDelay -= m_lastPirCpbDelay;
+
     if (slice->m_sliceType == I_SLICE)
     {
-        pir->framesSinceLastPir = 0;
+        pir->ticksSinceLastPir = 0;
         m_bQueuedIntraRefresh = 0;
         /* PIR is currently only supported with ref == 1, so any intra frame effectively refreshes
          * the whole frame and counts as an intra refresh. */
@@ -1080,16 +1162,16 @@ void Encoder::calcRefreshInterval(Frame* frameEnc)
     else if (slice->m_sliceType == P_SLICE)
     {
         Frame* ref = frameEnc->m_encData->m_slice->m_refFrameList[0][0];
-        int pocdiff = frameEnc->m_poc - ref->m_poc;
-        int numPFramesInGOP = m_param->keyframeMax / pocdiff;
-        int increment = (numBlocksInRow + numPFramesInGOP - 1) / numPFramesInGOP;
+        int ticksdiff = (int)(frameEnc->m_displayPicCount - ref->m_displayPicCount);
+        int numPFramesTicksInGOP = m_param->keyframeMax / ticksdiff;
+        int increment = (numBlocksInRow + numPFramesTicksInGOP - 1) / numPFramesTicksInGOP;
         pir->pirEndCol = ref->m_encData->m_pir.pirEndCol;
-        pir->framesSinceLastPir = ref->m_encData->m_pir.framesSinceLastPir + pocdiff;
-        if (pir->framesSinceLastPir >= m_param->keyframeMax ||
+        pir->ticksSinceLastPir = ref->m_encData->m_pir.ticksSinceLastPir + ticksdiff;
+        if (pir->ticksSinceLastPir >= m_param->keyframeMax ||
             (m_bQueuedIntraRefresh && pir->pirEndCol >= numBlocksInRow))
         {
             pir->pirEndCol = 0;
-            pir->framesSinceLastPir = 0;
+            pir->ticksSinceLastPir = 0;
             m_bQueuedIntraRefresh = 0;
             frameEnc->m_lowres.bKeyframe = 1;
         }
@@ -1100,6 +1182,10 @@ void Encoder::calcRefreshInterval(Frame* frameEnc)
         {
             pir->pirEndCol = numBlocksInRow;
         }
+    }
+    if (frameEnc->m_lowres.bKeyframe)
+    {
+        m_lastPirCpbDelay = lastCpbDelay;
     }
 }
 
@@ -1499,7 +1585,10 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
         m_dpb->recycleUnreferenced();
 
         if (m_param->bEnableTemporalFilter)
+        {
+            ScopedLock lock(m_lookahead->m_inputLock);
             m_lookahead->m_origPicBuf->recycleOrigPicList();
+        }
     }
 
     if ((pic_in && (!m_param->chunkEnd || (m_encodedFrameNum < m_param->chunkEnd))) || (m_param->bEnableFrameDuplication && !pic_in && (read < written)))
@@ -1558,13 +1647,13 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 {
                     if (m_dupBuffer[0]->bDup)
                     {
-                        m_dupBuffer[0]->dupPic->picStruct = tripling;
+                        m_dupBuffer[0]->dupPic->picStruct = PIC_STRUCT_TRIPLING;
                         m_dupBuffer[0]->bDup = false;
                         read++;
                     }
                     else
                     {
-                        m_dupBuffer[0]->dupPic->picStruct = doubling;
+                        m_dupBuffer[0]->dupPic->picStruct = PIC_STRUCT_DOUBLING;
                         m_dupBuffer[0]->bDup = true;
                         m_dupBuffer[1]->bOccupied = false;
                         read++;
@@ -1683,6 +1772,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 inFrame[layer]->m_lowresInit = false;
                 inFrame[layer]->m_isInsideWindow = 0;
                 inFrame[layer]->m_tempLayer = 0;
+                inFrame[layer]->m_bPyramidLayer = 0;
                 inFrame[layer]->m_sameLayerRefPic = 0;
 #if ENABLE_MULTIVIEW
                 inFrame[layer]->m_viewId = m_param->numViews > 1 ? layer : 0;
@@ -1727,6 +1817,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
             inFrame[layer]->m_fencPic->copyFromPicture(*inputPic[!m_param->format ? (m_param->numScalableLayers > 1) ? 0 : layer : 0], *m_param, m_sps.conformanceWindow.rightOffset, m_sps.conformanceWindow.bottomOffset, !layer);
 
             inFrame[layer]->m_poc = (!layer) ? (++m_pocLast) : m_pocLast;
+            inFrame[layer]->m_sourcePoc = m_sourcePocNext;
             inFrame[layer]->m_userData = inputPic[0]->userData;
             inFrame[layer]->m_pts = inputPic[0]->pts;
             inFrame[layer]-> vbvEndFlag = inputPic[0]->vbvEndFlag;
@@ -1737,20 +1828,44 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 rcEntry = &(m_rateControl->m_rce2Pass[inFrame[layer]->m_poc]);
                 if (rcEntry->scenecut)
                 {
-                    int backwardWindow = X265_MIN(int((m_param->bwdMaxScenecutWindow / 1000.0) * (m_param->fpsNum / m_param->fpsDenom)), p->lookaheadDepth);
-                    for (int i = 1; i <= backwardWindow; i++)
+                    /* window in ticks, measured back from this frame's display tick (m_clockTickCount, not yet advanced) */
+                    int64_t backwardWindowTicks = (int64_t)((m_param->bwdMaxScenecutWindow / 1000.0) * ((double)m_param->fpsNum / m_param->fpsDenom));
+                    for (int i = 1; i <= p->lookaheadDepth; i++)
                     {
                         int frameNum = inFrame[layer]->m_poc - i;
                         Frame* frame = m_lookahead->m_inputQueue.getPOC(frameNum, 0);
-                        if (frame)
-                            frame->m_isInsideWindow = BACKWARD_WINDOW;
+                        if (!frame)
+                            continue;
+                        if ((int64_t)m_clockTickCount - frame->m_displayPicCount > backwardWindowTicks)
+                            break;
+                        frame->m_isInsideWindow = BACKWARD_WINDOW;
                     }
                 }
             }
 
             inFrame[layer]->m_forceqp = inputPic[0]->forceqp;
             inFrame[layer]->m_param = (m_reconfigure || m_reconfigureRc || m_param->bConfigRCFrame) ? m_latestParam : m_param;
-            inFrame[layer]->m_picStruct = inputPic[0]->picStruct;
+
+            /* picStruct is ignored in VFR: the durations are given by durationInTicks */
+            if (inFrame[layer]->m_param->rc.bVfrFlag)
+                inFrame[layer]->m_picStruct = PIC_STRUCT_AUTO;
+            else if (inFrame[layer]->m_param->pictureStructure >= 0)
+                inFrame[layer]->m_picStruct = inFrame[layer]->m_param->pictureStructure;
+            else if (inFrame[layer]->m_param->bEmitFrameFieldInfo)
+                inFrame[layer]->m_picStruct = inputPic[0]->picStruct;
+            else
+                inFrame[layer]->m_picStruct = PIC_STRUCT_AUTO;
+
+            if (inFrame[layer]->m_picStruct >= PIC_STRUCT_COUNT)
+                inFrame[layer]->m_picStruct = PIC_STRUCT_AUTO;
+
+            /* Set up frame timing info for slicetype and ratecontrol and the frame timebase (could change across cvs, if no HRD) */
+            if (inFrame[layer]->m_param->bEmitVUITimingInfo)
+                inFrame[layer]->m_timebase = ((double)m_sps.vuiParameters.timingInfo.numUnitsInTick / (double)m_sps.vuiParameters.timingInfo.timeScale);
+            else
+                inFrame[layer]->m_timebase = ((double)inFrame[layer]->m_param->fpsDenom / (double)inFrame[layer]->m_param->fpsNum);
+
+            inFrame[layer]->m_displayPicCount = m_clockTickCount;
 
             /*Copy reconfigured RC parameters to frame*/
             if (m_param->rc.rateControlMode == X265_RC_ABR)
@@ -1765,6 +1880,27 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
 
             /* Encoder holds a reference count until stats collection is finished */
             ATOMIC_INC(&inFrame[layer]->m_countRefEncoders);
+        }
+
+        if (m_param->rc.bVfrFlag)
+            inFrame[0]->m_duration = X265_MAX(1u, inputPic[0]->durationInTicks); /* a duration is never zero */
+        else
+            inFrame[0]->m_duration = g_deltaToDivisor[inFrame[0]->m_picStruct];
+
+        for (int layer = 1; layer < m_param->numLayers; layer++)
+            inFrame[layer]->m_duration = inFrame[0]->m_duration;
+
+        /* update presentation tick count */
+        m_clockTickCount += inFrame[0]->m_duration;
+
+        m_sourcePocNext++;
+        if (m_param->bEnableFrameDuplication)
+        {
+            /* A doubled or tripled picture also stands for the duplicates dropped after it */
+            if (inputPic[0]->picStruct == PIC_STRUCT_DOUBLING)
+                m_sourcePocNext++;
+            else if (inputPic[0]->picStruct == PIC_STRUCT_TRIPLING)
+                m_sourcePocNext += 2;
         }
         copyUserSEIMessages(inFrame[0], inputPic[0]);
 
@@ -1854,6 +1990,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                     {
                         inFrame[0]->m_lowres.plannedSatd[index] = inFrame[0]->m_analysisData.lookahead.plannedSatd[index];
                         inFrame[0]->m_lowres.plannedType[index] = inFrame[0]->m_analysisData.lookahead.plannedType[index];
+                        inFrame[0]->m_lowres.plannedBQpCoef[index] = -1; /* not in the analysis data */
                     }
                 }
             }
@@ -1865,7 +2002,10 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
             m_rateControl->m_accumPNorm = rc->cumulativePNorm;
             m_rateControl->m_isNextGop = true;
             for (int j = 0; j < 3; j++)
+            {
                 m_rateControl->m_lastQScaleFor[j] = rc->lastQScaleFor[j];
+                m_rateControl->m_lastZoneQpOffset[j] = rc->lastZoneQpOffset[j];
+            }
             m_rateControl->m_wantedBitsWindow = rc->wantedBitsWindow;
             m_rateControl->m_cplxrSum = rc->cplxrSum;
             m_rateControl->m_totalBits = rc->totalBits;
@@ -1885,9 +2025,9 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
             m_param->bUseRcStats = 0;
         }
 
-        if (m_param->bEnableFrameDuplication && ((read < written) || (m_dupBuffer[0]->dupPic->picStruct == tripling && (read <= written))))
+        if (m_param->bEnableFrameDuplication && ((read < written) || (m_dupBuffer[0]->dupPic->picStruct == PIC_STRUCT_TRIPLING && (read <= written))))
         {
-            if (m_dupBuffer[0]->dupPic->picStruct == tripling)
+            if (m_dupBuffer[0]->dupPic->picStruct == PIC_STRUCT_TRIPLING)
                 m_dupBuffer[0]->bOccupied = m_dupBuffer[1]->bOccupied = false;
             else
             {
@@ -1899,12 +2039,26 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
         if (m_reconfigureRc || m_param->bConfigRCFrame)
             inFrame[0]->m_reconfigureRc = true;
 
+        /* Extend chroma borders unconditionally, before this frame can be
+         * referenced by any other frame encoder thread. This replaces the
+         * lazy, flag-guarded extension that used to happen inside
+         * weightAnalyse(), which raced with compressCTU() reading the same
+         * buffer on another thread with no synchronization between them. */
+        if (m_param->internalCsp != X265_CSP_I400)
+        {
+            PicYuv *orig = inFrame[0]->m_fencPic;
+            int width  = orig->m_picWidth  >> orig->m_hChromaShift;
+            int height = orig->m_picHeight >> orig->m_vChromaShift;
+            extendPicBorder(orig->m_picOrg[1], orig->m_strideC, width, height, orig->m_chromaMarginX, orig->m_chromaMarginY);
+            extendPicBorder(orig->m_picOrg[2], orig->m_strideC, width, height, orig->m_chromaMarginX, orig->m_chromaMarginY);
+        }
+
         if (m_param->bEnableTemporalFilter)
         {
             if (!m_pocLast)
             {
                 /*One shot allocation of frames in OriginalPictureBuffer*/
-                int numFramesinOPB = X265_MAX(m_param->bframes, m_param->frameNumThreads) + 2;
+                int numFramesinOPB = X265_MAX(X265_MAX(m_param->bframes, m_param->frameNumThreads), 2 * m_param->mcstfFrameRange) + 2;
                 for (int i = 0; i < numFramesinOPB; i++)
                 {
                     Frame* dupFrame = new Frame;
@@ -1942,15 +2096,15 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
             if (m_param->totalFrames && (inFrame[0]->m_poc >= (m_param->totalFrames - inFrame[0]->m_mcstf->m_range)))
                 inFrame[0]->m_refPicCnt[1] -= (uint8_t)(inFrame[0]->m_poc + inFrame[0]->m_mcstf->m_range - m_param->totalFrames + 1);
 
-            //Extend full-res original picture border
+            //Extend full-res original picture luma border (chroma already extended above)
             PicYuv *orig = inFrame[0]->m_fencPic;
             extendPicBorder(orig->m_picOrg[0], orig->m_stride, orig->m_picWidth, orig->m_picHeight, orig->m_lumaMarginX, orig->m_lumaMarginY);
-            extendPicBorder(orig->m_picOrg[1], orig->m_strideC, orig->m_picWidth >> orig->m_hChromaShift, orig->m_picHeight >> orig->m_vChromaShift, orig->m_chromaMarginX, orig->m_chromaMarginY);
-            extendPicBorder(orig->m_picOrg[2], orig->m_strideC, orig->m_picWidth >> orig->m_hChromaShift, orig->m_picHeight >> orig->m_vChromaShift, orig->m_chromaMarginX, orig->m_chromaMarginY);
 
             //TODO: Add subsampling here if required
             inFrame[0]->m_mcstffencPic->copyFromFrame(inFrame[0]->m_fencPic);
-            m_lookahead->m_origPicBuf->addPicture(inFrame[0]);;
+            m_lookahead->m_inputLock.acquire();
+            m_lookahead->m_origPicBuf->addPicture(inFrame[0]);
+            m_lookahead->m_inputLock.release();
         }
 
         m_lookahead->addPicture(*inFrame[0], sliceType);
@@ -2003,6 +2157,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                     x265_free_analysis_data(m_param, &outFrame->m_analysisData);
                 if (pic_out)
                 {
+                    curEncoder->m_frameFilter.finishNonReferenceRecon();
                     PicYuv* recpic = outFrame->m_reconPic[0];
                     pic_out[sLayer].poc = slice->m_poc;
                     pic_out[sLayer].bitDepth = X265_DEPTH;
@@ -2202,6 +2357,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
 
                 if (m_param->bEnableTemporalFilter)
                 {
+                    m_lookahead->m_inputLock.acquire();
                     Frame* curFrame = m_lookahead->m_origPicBuf->m_mcstfPicList.getPOCMCSTF(outFrame->m_poc);
                     X265_CHECK(curFrame, "Outframe not found in DPB's mcstfPicList");
                     curFrame->m_refPicCnt[0]--;
@@ -2209,6 +2365,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                     curFrame = m_lookahead->m_origPicBuf->m_mcstfOrigPicList.getPOCMCSTF(outFrame->m_poc);
                     X265_CHECK(curFrame, "Outframe not found in OPB's mcstfOrigPicList");
                     curFrame->m_refPicCnt[1]--;
+                    m_lookahead->m_inputLock.release();
                 }
 
                 /* Allow this frame to be recycled if no frame encoders are using it for reference */
@@ -2217,7 +2374,10 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                     ATOMIC_DEC(&outFrame->m_countRefEncoders);
                     m_dpb->recycleUnreferenced();
                     if (m_param->bEnableTemporalFilter)
+                    {
+                        ScopedLock lock(m_lookahead->m_inputLock);
                         m_lookahead->m_origPicBuf->recycleOrigPicList();
+                    }
                 }
                 else
                     m_exportedPic[sLayer] = outFrame;
@@ -2234,9 +2394,9 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
 
         /* pop a single frame from decided list, then provide to frame encoder
          * curEncoder is guaranteed to be idle at this point */
-        if (!pass)
+        if (!pass && (!m_param->chunkEnd || (m_encodedFrameNum < m_param->chunkEnd)))
             frameEnc[0] = m_lookahead->getDecidedPicture();
-        if (frameEnc[0] && !pass && (!m_param->chunkEnd || (m_encodedFrameNum < m_param->chunkEnd)))
+        if (frameEnc[0] && !pass)
         {
 
 #if ENABLE_ALPHA || ENABLE_MULTIVIEW
@@ -2252,6 +2412,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                     frameEnc[layer]->m_lowres.sliceType = IS_X265_TYPE_I(baseViewType) ? X265_TYPE_P : baseViewType;
                 frameEnc[layer]->m_lowres.bKeyframe = frameEnc[0]->m_lowres.bKeyframe;
                 frameEnc[layer]->m_tempLayer = frameEnc[0]->m_tempLayer;
+                frameEnc[layer]->m_bPyramidLayer = frameEnc[0]->m_bPyramidLayer;
             }
 #endif
 
@@ -2262,13 +2423,14 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
 
                 if (rcEntry->scenecut)
                 {
+                    /* positions and window in display ticks */
                     if (m_rateControl->m_lastScenecut == -1)
-                        m_rateControl->m_lastScenecut = frameEnc[0]->m_poc;
+                        m_rateControl->m_lastScenecut = frameEnc[0]->m_displayPicCount;
                     else
                     {
-                        int maxWindowSize = int((m_param->fwdMaxScenecutWindow / 1000.0) * (m_param->fpsNum / m_param->fpsDenom) + 0.5);
-                        if (frameEnc[0]->m_poc > (m_rateControl->m_lastScenecut + maxWindowSize))
-                            m_rateControl->m_lastScenecut = frameEnc[0]->m_poc;
+                        int64_t maxWindowTicks = (int64_t)((m_param->fwdMaxScenecutWindow / 1000.0) * ((double)m_param->fpsNum / m_param->fpsDenom) + 0.5);
+                        if (frameEnc[0]->m_displayPicCount > (m_rateControl->m_lastScenecut + maxWindowTicks))
+                            m_rateControl->m_lastScenecut = frameEnc[0]->m_displayPicCount;
                     }
                 }
             }
@@ -2474,6 +2636,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                     if ((frameEnc[layer]->m_poc == (m_param->totalFrames - 1)) || (frameEnc[layer]->m_lowres.sliceType == X265_TYPE_I) || (frameEnc[layer]->m_lowres.sliceType == X265_TYPE_IDR))
                     {
                         frameEnc[layer]->m_tempLayer = (int8_t)0;
+                        frameEnc[layer]->m_bPyramidLayer = 0;
                     }
                 }
             }
@@ -2486,6 +2649,13 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 X265_CHECK(!m_lookahead->m_origPicBuf->m_mcstfOrigPicFreeList.empty(), "Frames not available in Encoded OPB");
 
                 Frame* dupFrame = m_lookahead->m_origPicBuf->m_mcstfOrigPicFreeList.popBackMCSTF();
+                if (!dupFrame)
+                {
+                    x265_log(m_param, X265_LOG_ERROR,
+                             "MCSTF: original picture buffer exhausted (mcstf-ref-range too large for bframes/frame-threads), aborting encode\n");
+                    m_aborted = true;
+                    return -1;
+                }
                 dupFrame->m_fencPic->copyFromFrame(frameEnc[0]->m_fencPic);
                 dupFrame->m_mcstffencPic->copyFromFrame(frameEnc[0]->m_mcstffencPic);
                 dupFrame->m_poc = frameEnc[0]->m_poc;
@@ -2526,14 +2696,14 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                     slice->m_bUseSao = curEncoder->m_frameFilter.m_useSao = 0;
                 }
             }
-            if (m_param->rc.rateControlMode != X265_RC_CQP)
-                m_lookahead->getEstimatedPictureCost(frameEnc[0]);
-
             if (m_param->bIntraRefresh)
                  calcRefreshInterval(frameEnc[0]);
 
+            if (m_param->rc.rateControlMode != X265_RC_CQP)
+                m_lookahead->getEstimatedPictureCost(frameEnc[0]);
+
             // Generate MCSTF References and perform HME
-            if (m_param->bEnableTemporalFilter && isFilterThisframe(frameEnc[0]->m_mcstf->m_sliceTypeConfig, frameEnc[0]->m_lowres.sliceType))
+            if (m_param->bEnableTemporalFilter && frameEnc[0]->m_lowres.bApplyFilter)
             {
                 for (int i = 0; i < frameEnc[0]->m_mcstf->m_numRef; i++)
                 {
@@ -2558,7 +2728,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
             }
 
             /* Allow FrameEncoder::compressFrame() to start in the frame encoder thread */
-            if (!curEncoder->startCompressFrame(frameEnc))
+            if (!curEncoder->startCompressFrame(frameEnc, pic_out != NULL))
                 m_aborted = true;
         }
         else if (m_encodedFrameNum)
@@ -2796,10 +2966,15 @@ void EncStats::addQP(double aveQp)
     m_totalQp += aveQp;
 }
 
+void EncStats::addDuration(unsigned int durationInVuiTB)
+{
+    m_totDuration += durationInVuiTB;
+}
+
 char* Encoder::statsString(EncStats& stat, char* buffer, size_t bufferSize)
 {
     double fps = (double)m_param->fpsNum / m_param->fpsDenom;
-    double scale = fps / 1000 / (double)stat.m_numPics;
+    double scale = (fps / 1000.) / double(stat.m_totDuration);
 
     int len = snprintf(buffer, bufferSize, "%6u, ", stat.m_numPics);
 
@@ -2869,7 +3044,8 @@ void Encoder::printSummary()
         {
             int p = 0;
             double elapsedEncodeTime = (double)(x265_mdate() - m_encodeStartTime) / 1000000;
-            double elapsedVideoTime = (double)m_analyzeAll[layer].m_numPics * m_param->fpsDenom / m_param->fpsNum;
+            /* with temporal layering totDuration and numPics of each layers are equal. Else they can differ (VFR or pulldown) */
+            double elapsedVideoTime = double(m_analyzeAll[layer].m_totDuration) * double(m_param->fpsDenom) / double(m_param->fpsNum);
             double bitrate = (0.001f * m_analyzeAll[layer].m_accBits) / elapsedVideoTime;
 
             p += snprintf(buffer + p, sizeof(buffer) - p,"\nencoded %d frames in %.2fs (%.2f fps), %.2f kb/s, Avg QP:%2.2lf", m_analyzeAll[layer].m_numPics,
@@ -2909,11 +3085,10 @@ void Encoder::printSummary()
         for (int i = 0; i < m_numPools; i++)
             totalWorkerCount += m_threadPool[i].m_numWorkers;
 
-        int64_t  batchElapsedTime, coopSliceElapsedTime;
-        uint64_t batchCount, coopSliceCount;
-        m_lookahead->getWorkerStats(batchElapsedTime, batchCount, coopSliceElapsedTime, coopSliceCount);
+        int64_t framecostBatchElapsedTime, coopSliceElapsedTime, mcstfBatchElapsedTime;
+        m_lookahead->getWorkerStats(framecostBatchElapsedTime, coopSliceElapsedTime, mcstfBatchElapsedTime);
         int64_t lookaheadWorkerTime = m_lookahead->m_slicetypeDecideElapsedTime + m_lookahead->m_preLookaheadElapsedTime +
-            batchElapsedTime + coopSliceElapsedTime;
+            framecostBatchElapsedTime + coopSliceElapsedTime + mcstfBatchElapsedTime;
 
         int64_t totalWorkerTime = cuStats.totalCTUTime + cuStats.loopFilterElapsedTime + cuStats.pmodeTime +
             cuStats.pmeTime + lookaheadWorkerTime + cuStats.weightAnalyzeTime + cuStats.tmeTime;
@@ -3000,10 +3175,17 @@ void Encoder::printSummary()
                 ELAPSED_MSEC(cuStats.pmodeTime) / cuStats.countPModeTasks);
         }
 
-        x265_log(m_param, X265_LOG_INFO, "CU: %%%05.2lf time spent in slicetypeDecide (avg %.3lfms) and prelookahead (avg %.3lfms)\n",
+        x265_log(m_param, X265_LOG_INFO, "CU: %%%05.2lf time spent in slicetypeDecide (avg %.3lfms), framecost estimation (avg %.3lfms) and prelookahead (avg %.3lfms)\n",
             100.0 * lookaheadWorkerTime / totalWorkerTime,
             ELAPSED_MSEC(m_lookahead->m_slicetypeDecideElapsedTime) / m_lookahead->m_countSlicetypeDecide,
+            ELAPSED_MSEC(m_lookahead->m_framecostElapsedTime) / m_lookahead->m_countFramecosts,
             ELAPSED_MSEC(m_lookahead->m_preLookaheadElapsedTime) / m_lookahead->m_countPreLookahead);
+        if (m_param->bEnableTemporalFilter)
+        {
+            x265_log(m_param, X265_LOG_INFO, "CU: %%%05.2lf time spent in temporal filtering (avg %.3lfms per frame)\n",
+                100.0 * mcstfBatchElapsedTime / totalWorkerTime,
+                ELAPSED_MSEC(m_lookahead->m_temporalFilterElapsedTime) / m_lookahead->m_countTemporalFilter);
+        }
 
         x265_log(m_param, X265_LOG_INFO, "CU: %%%05.2lf time spent in other tasks\n",
             100.0 * unaccounted / totalWorkerTime);
@@ -3072,7 +3254,8 @@ void Encoder::fetchStats(x265_stats *stats, size_t statsSizeBytes, int layer)
         {
             stats->globalSsim = m_analyzeAll[layer].m_globalSsim / stats->encodedPictureCount;
             stats->globalPsnr = (stats->globalPsnrY * 6 + stats->globalPsnrU + stats->globalPsnrV) / (8 * stats->encodedPictureCount);
-            stats->elapsedVideoTime = (double)stats->encodedPictureCount * m_param->fpsDenom / m_param->fpsNum;
+            /* durations are in VUI clock ticks: a picture is not one tick with VFR or pulldown */
+            stats->elapsedVideoTime = (double)m_analyzeAll[layer].m_totDuration * m_param->fpsDenom / m_param->fpsNum;
             stats->bitrate = (0.001f * stats->accBits) / stats->elapsedVideoTime;
         }
         else
@@ -3150,6 +3333,8 @@ void Encoder::finishFrameStats(Frame* curFrame, FrameEncoder *curEncoder, x265_f
     m_analyzeAll[layer].addBits(bits);
     m_analyzeAll[layer].addQP(curEncData.m_avgQpAq);
 
+    m_analyzeAll[layer].addDuration(curFrame->m_duration);
+
     if (m_param->bEnablePsnr)
         m_analyzeAll[layer].addPsnr(psnrY, psnrU, psnrV);
 
@@ -3163,6 +3348,7 @@ void Encoder::finishFrameStats(Frame* curFrame, FrameEncoder *curEncoder, x265_f
     {
         m_analyzeI[layer].addBits(bits);
         m_analyzeI[layer].addQP(curEncData.m_avgQpAq);
+        m_analyzeI[layer].addDuration(curFrame->m_duration);
         if (m_param->bEnablePsnr)
             m_analyzeI[layer].addPsnr(psnrY, psnrU, psnrV);
         if (m_param->bEnableSsim)
@@ -3172,6 +3358,7 @@ void Encoder::finishFrameStats(Frame* curFrame, FrameEncoder *curEncoder, x265_f
     {
         m_analyzeP[layer].addBits(bits);
         m_analyzeP[layer].addQP(curEncData.m_avgQpAq);
+        m_analyzeP[layer].addDuration(curFrame->m_duration);
         if (m_param->bEnablePsnr)
             m_analyzeP[layer].addPsnr(psnrY, psnrU, psnrV);
         if (m_param->bEnableSsim)
@@ -3181,6 +3368,7 @@ void Encoder::finishFrameStats(Frame* curFrame, FrameEncoder *curEncoder, x265_f
     {
         m_analyzeB[layer].addBits(bits);
         m_analyzeB[layer].addQP(curEncData.m_avgQpAq);
+        m_analyzeB[layer].addDuration(curFrame->m_duration);
         if (m_param->bEnablePsnr)
             m_analyzeB[layer].addPsnr(psnrY, psnrU, psnrV);
         if (m_param->bEnableSsim)
@@ -3305,6 +3493,12 @@ void Encoder::finishFrameStats(Frame* curFrame, FrameEncoder *curEncoder, x265_f
             frameStats->currTrQP = curFrame->m_targetQp;
         }
 
+        if (m_param->bSelectiveMCSTF && m_param->csvLogLevel >= 2)
+        {
+            frameStats->frameNoise     = curFrame->m_lowres.noiseScore;
+            frameStats->isMCSTFEnabled = curFrame->m_lowres.bApplyFilter ? 1 : 0;
+        }
+
         if (m_param->csvLogLevel >= 1)
         {
             frameStats->cuStats.percentIntraNxN = curFrame->m_encData->m_frameStats.percentIntraNxN;
@@ -3398,7 +3592,7 @@ void Encoder::getStreamHeaders(NALList& list, Entropy& sbacCoder, Bitstream& bs)
         bs.write(0x10, 8);
         list.serialize(NAL_UNIT_ACCESS_UNIT_DELIMITER, bs);
     }
-    
+
     /* headers for start of bitstream */
     bs.resetBits();
 #if ENABLE_ALPHA || ENABLE_MULTIVIEW
@@ -3430,7 +3624,7 @@ void Encoder::getStreamHeaders(NALList& list, Entropy& sbacCoder, Bitstream& bs)
     {
         SEIAlphaChannelInfo m_alpha;
         m_alpha.alpha_channel_cancel_flag = !m_param->numScalableLayers;
-        m_alpha.writeSEImessages(bs, m_sps, NAL_UNIT_PREFIX_SEI, list, m_param->bSingleSeiNal);
+        m_alpha.writeStreamHeaderSEI(bs, m_sps, list, m_param->bSingleSeiNal);
     }
 #endif
 
@@ -3439,16 +3633,16 @@ void Encoder::getStreamHeaders(NALList& list, Entropy& sbacCoder, Bitstream& bs)
     if (m_param->numViews > 1)
     {
         SEIThreeDimensionalReferenceDisplaysInfo m_multiview_1;
-        m_multiview_1.writeSEImessages(bs, m_sps, NAL_UNIT_PREFIX_SEI, list, m_param->bSingleSeiNal, 0);
+        m_multiview_1.writeStreamHeaderSEI(bs, m_sps, list, m_param->bSingleSeiNal);
 
         SEIMultiviewSceneInfo m_multiview_2;
-        m_multiview_2.writeSEImessages(bs, m_sps, NAL_UNIT_PREFIX_SEI, list, m_param->bSingleSeiNal, 0);
+        m_multiview_2.writeStreamHeaderSEI(bs, m_sps, list, m_param->bSingleSeiNal);
 
         SEIMultiviewAcquisitionInfo m_multiview_3;
-        m_multiview_3.writeSEImessages(bs, m_sps, NAL_UNIT_PREFIX_SEI, list, m_param->bSingleSeiNal, 0);
+        m_multiview_3.writeStreamHeaderSEI(bs, m_sps, list, m_param->bSingleSeiNal);
 
         SEIMultiviewViewPosition m_multiview_4;
-        m_multiview_4.writeSEImessages(bs, m_sps, NAL_UNIT_PREFIX_SEI, list, m_param->bSingleSeiNal, 0);
+        m_multiview_4.writeStreamHeaderSEI(bs, m_sps, list, m_param->bSingleSeiNal);
     }
 #endif
 
@@ -3462,14 +3656,14 @@ void Encoder::getStreamHeaders(NALList& list, Entropy& sbacCoder, Bitstream& bs)
             SEIContentLightLevel cllsei;
             cllsei.max_content_light_level = m_param->maxCLL;
             cllsei.max_pic_average_light_level = m_param->maxFALL;
-            cllsei.writeSEImessages(bs, m_sps, NAL_UNIT_PREFIX_SEI, list, m_param->bSingleSeiNal);
+            cllsei.writeStreamHeaderSEI(bs, m_sps, list, m_param->bSingleSeiNal);
         }
 
         if (strlen(m_param->masteringDisplayColorVolume))
         {
             SEIMasteringDisplayColorVolume mdsei;
             if (mdsei.parse(m_param->masteringDisplayColorVolume))
-                mdsei.writeSEImessages(bs, m_sps, NAL_UNIT_PREFIX_SEI, list, m_param->bSingleSeiNal);
+                mdsei.writeStreamHeaderSEI(bs, m_sps, list, m_param->bSingleSeiNal);
             else
                 x265_log(m_param, X265_LOG_WARNING, "unable to parse mastering display color volume info\n");
         }
@@ -3493,7 +3687,7 @@ void Encoder::getStreamHeaders(NALList& list, Entropy& sbacCoder, Bitstream& bs)
                 SEIuserDataUnregistered idsei;
                 idsei.m_userData = (uint8_t*)buffer;
                 idsei.setSize((uint32_t)strlen(buffer));
-                idsei.writeSEImessages(bs, m_sps, NAL_UNIT_PREFIX_SEI, list, m_param->bSingleSeiNal);
+                idsei.writeStreamHeaderSEI(bs, m_sps, list, m_param->bSingleSeiNal);
 
                 X265_FREE(buffer);
             }
@@ -3502,13 +3696,13 @@ void Encoder::getStreamHeaders(NALList& list, Entropy& sbacCoder, Bitstream& bs)
         }
     }
 
-    if ((m_param->bEmitHRDSEI || !!m_param->interlaceMode))
+    if ((m_param->bEmitHRDSEI || m_param->bEmitFrameFieldInfo))
     {
         /* Picture Timing and Buffering Period SEI require the SPS to be "activated" */
         SEIActiveParameterSets sei;
         sei.m_selfContainedCvsFlag = true;
         sei.m_noParamSetUpdateFlag = true;
-        sei.writeSEImessages(bs, m_sps, NAL_UNIT_PREFIX_SEI, list, m_param->bSingleSeiNal);
+        sei.writeStreamHeaderSEI(bs, m_sps, list, m_param->bSingleSeiNal);
     }
 }
 
@@ -3704,11 +3898,11 @@ void Encoder::initSPS(SPS *sps)
     vui.defaultDisplayWindow.bottomOffset = m_param->vui.defDispWinBottomOffset;
     vui.defaultDisplayWindow.leftOffset = m_param->vui.defDispWinLeftOffset;
 
-    vui.frameFieldInfoPresentFlag = !!m_param->interlaceMode || (m_param->pictureStructure >= 0);
+    vui.frameFieldInfoPresentFlag = m_param->bEmitFrameFieldInfo;
     vui.fieldSeqFlag = !!m_param->interlaceMode;
 
-    vui.hrdParametersPresentFlag = m_param->bEmitHRDSEI;
-
+    vui.hrdParametersPresentFlag = m_param->bEmitHRDSEI && m_param->bEmitVUITimingInfo && m_param->bEmitVUIHRDInfo;
+    sps->bCpbDpbDelaysPresent = m_param->bEmitHRDSEI;
     vui.timingInfo.numUnitsInTick = m_param->fpsDenom;
     vui.timingInfo.timeScale = m_param->fpsNum;
     sps->sps_extension_flag = false;
@@ -3736,10 +3930,15 @@ void Encoder::initPPS(PPS *pps)
     bool bIsVbv = m_param->rc.vbvBufferSize > 0 && m_param->rc.vbvMaxBitrate > 0;
     bool bEnableDistOffset = m_param->analysisMultiPassDistortion && m_param->rc.bStatRead;
 
-    if (!m_param->bLossless && (m_param->rc.aqMode || bIsVbv || m_param->bAQMotion))
+    bool bFoveaActive = m_param->foveaDelta > 0.0f;
+    if (!m_param->bLossless && (m_param->rc.aqMode || bIsVbv || m_param->bAQMotion || bFoveaActive))
     {
         pps->bUseDQP = true;
-        pps->maxCuDQPDepth = g_log2Size[m_param->maxCUSize] - g_log2Size[m_param->rc.qgSize];
+        /* Use 16-block granularity for fovea (matches quantOffsets grid), else use qgSize */
+        if (bFoveaActive && !m_param->rc.aqMode)
+            pps->maxCuDQPDepth = g_log2Size[m_param->maxCUSize] - g_log2Size[16];
+        else
+            pps->maxCuDQPDepth = g_log2Size[m_param->maxCUSize] - g_log2Size[m_param->rc.qgSize];
         X265_CHECK(pps->maxCuDQPDepth <= 3, "max CU DQP depth cannot be greater than 3\n");
     }
     else if (!m_param->bLossless && bEnableDistOffset)
@@ -3872,6 +4071,10 @@ void Encoder::configureDolbyVisionParams(x265_param* p)
 
     if (dovi[doviProfile].doviProfileId == 50)
         p->crQpOffset = 3;
+
+    /* assume that if the dovi has HRD SEIs then it shall carry its config and timing */
+    if (p->bEmitHRDSEI)
+        p->bEmitVUITimingInfo = p->bEmitVUIHRDInfo = 1;
 }
 
 void Encoder::configureVideoSignalTypePreset(x265_param* p)
@@ -3938,7 +4141,7 @@ void Encoder::configure(x265_param *p)
     this->m_param = p;
     if (p->bAnalysisType == AVC_INFO)
         this->m_externalFlush = true;
-    else 
+    else
         this->m_externalFlush = false;
 
     if (p->bAnalysisType == AVC_INFO && (p->limitTU == 3 || p->limitTU == 4))
@@ -3950,6 +4153,25 @@ void Encoder::configure(x265_param *p)
     {
         p->minCUSize = 8;
         x265_log(p, X265_LOG_WARNING, "Setting minCuSize = 8, AVCINFO expects 8x8 blocks\n");
+    }
+
+    if (p->bEnableMLCTUPred)
+    {
+#ifdef ENABLE_MLCTUPRED
+        if (p->maxCUSize != 64 && p->maxCUSize != 32)
+        {
+            x265_log(p, X265_LOG_WARNING, "ML CTU pred requires --ctu 64 or 32, disabling ml-ctu-pred\n");
+            p->bEnableMLCTUPred = 0;
+        }
+        else if (p->numLayers > 1)
+        {
+            x265_log(p, X265_LOG_WARNING, "ML CTU pred does not support multi-layer encodes, disabling ml-ctu-pred\n");
+            p->bEnableMLCTUPred = 0;
+        }
+#else
+        x265_log(p, X265_LOG_WARNING, "x265 built without ENABLE_MLCTUPRED, disabling ml-ctu-pred\n");
+        p->bEnableMLCTUPred = 0;
+#endif
     }
 
     if (p->keyframeMax < 0)
@@ -4085,11 +4307,18 @@ void Encoder::configure(x265_param *p)
         x265_log(p, X265_LOG_WARNING, "hevc-aq enabled, disabling other aq-modes\n");
     }
 
+    if (p->foveaDelta > 0.0f && p->rc.qgSize == 8)
+    {
+        p->rc.qgSize = 16;
+        x265_log(p, X265_LOG_WARNING,
+                 "QGSize should be greater than 8 for foveated encoding, setting QGSize = %d\n", p->rc.qgSize);
+    }
+
     if (p->totalFrames && p->totalFrames <= 2 * ((float)p->fpsNum) / p->fpsDenom && p->rc.bStrictCbr)
         p->lookaheadDepth = p->totalFrames;
     if (p->bIntraRefresh)
     {
-        int numCuInWidth = (m_param->sourceWidth + m_param->maxCUSize - 1) / m_param->maxCUSize;
+        int numCuInWidth = (p->sourceWidth + p->maxCUSize - 1) / p->maxCUSize;
         if (p->maxNumReferences > 1)
         {
             x265_log(p,  X265_LOG_WARNING, "Max References > 1 + intra-refresh is not supported , setting max num references = 1\n");
@@ -4109,8 +4338,8 @@ void Encoder::configure(x265_param *p)
 
         x265_log(p,  X265_LOG_WARNING, "Scenecut is disabled when Intra Refresh is enabled\n");
 
-        if (((float)numCuInWidth - 1) / m_param->keyframeMax > 1)
-            x265_log(p,  X265_LOG_WARNING, "Keyint value is very low.It leads to frequent intra refreshes, can be almost every frame."
+        if (((float)numCuInWidth - 1) / p->keyframeMax > 1)
+            x265_log(p,  X265_LOG_WARNING, "Keyint value is very low. It leads to frequent intra refreshes, can be almost every frame."
                      "Prefered use case would be high keyint value or an API call to refresh when necessary\n");
 
     }
@@ -4129,7 +4358,7 @@ void Encoder::configure(x265_param *p)
 
     if (p->rc.rfConstantMin > p->rc.rfConstant)
     {
-        x265_log(m_param, X265_LOG_WARNING, "CRF min must be less than CRF\n");
+        x265_log(p, X265_LOG_WARNING, "CRF min must be less than CRF\n");
         p->rc.rfConstantMin = 0;
     }
 
@@ -4240,10 +4469,21 @@ void Encoder::configure(x265_param *p)
         p->limitReferences = 0;
     }
 
-    if ((m_param->bEnableTemporalFilter) && (p->bframes < 5)){
-        x265_log(p, X265_LOG_WARNING, "Setting the number of B-frames to 5, as MCSTF filter is enabled.\n");
-        p->bframes = 5;
+    if ((p->bEnableTemporalFilter) && (p->mcstfFrameRange > p->lookaheadDepth))
+    {
+        x265_log(p, X265_LOG_WARNING, "MCSTF frame range is greater than lookahead depth. Disabling MCSTF.\n");
+        p->bEnableTemporalFilter = 0;
     }
+
+    if (p->bSelectiveMCSTF && !p->bEnableTemporalFilter)
+    {
+        x265_log(p, X265_LOG_WARNING, "selective-mcstf requires mcstf to be enabled. Disabling selective-mcstf.\n");
+        p->bSelectiveMCSTF = 0;
+    }
+
+    if (p->bEnableTemporalFilter)
+        x265_log(p, X265_LOG_INFO, "MCSTF temporal pre-filter enabled (alters source before encoding); use --no-mcstf to disable\n");
+
     if ((p->bEnableTemporalSubLayers > 2) && !p->bframes)
     {
         x265_log(p, X265_LOG_WARNING, "B frames not enabled, temporal sublayer disabled\n");
@@ -4276,6 +4516,10 @@ void Encoder::configure(x265_param *p)
     }
 
     m_bframeDelay = p->bframes ? (p->bBPyramid ? 2 : 1) : 0;
+    /* the DTS delay must cover the deepest reorder, or DTS ends up after PTS: the hierarchical
+     * B-pyramid reorders more than 2 pictures from 7 B-frames on */
+    if (X265_HIERARCHICAL_BPYRAMID(p) && p->bframes > 1)
+        m_bframeDelay = X265_MAX(m_bframeDelay, (int)hierarchicalReorderPics(p->bframes));
 
     p->bFrameBias = X265_MIN(X265_MAX(-90, p->bFrameBias), 100);
     p->scenecutBias = (double)(p->scenecutBias / 100);
@@ -4343,7 +4587,7 @@ void Encoder::configure(x265_param *p)
     p->bEnableTSkipFast &= p->bEnableTransformSkip;
     p->bLimitSAO &= p->bEnableSAO;
 
-    if (m_param->bUseAnalysisFile && strlen(m_param->analysisLoad) && (p->confWinRightOffset || p->confWinBottomOffset))
+    if (p->bUseAnalysisFile && strlen(p->analysisLoad) && (p->confWinRightOffset || p->confWinBottomOffset))
         x265_log(p, X265_LOG_WARNING, "It is recommended not to set conformance window offset in file based analysis-load."
                                       " Offsets are shared in the analysis file already.\n");
     /* initialize the conformance window */
@@ -4354,12 +4598,12 @@ void Encoder::configure(x265_param *p)
     m_conformanceWindow.leftOffset = 0;
 
     uint32_t padsize = 0;
-    if (strlen(m_param->analysisLoad) && m_param->bUseAnalysisFile)
+    if (strlen(p->analysisLoad) && p->bUseAnalysisFile)
     {
-        m_analysisFileIn = x265_fopen(m_param->analysisLoad, "rb");
+        m_analysisFileIn = x265_fopen(p->analysisLoad, "rb");
         if (!m_analysisFileIn)
         {
-            x265_log_file(NULL, X265_LOG_ERROR, "Analysis load: failed to open file %s\n", m_param->analysisLoad);
+            x265_log_file(NULL, X265_LOG_ERROR, "Analysis load: failed to open file %s\n", p->analysisLoad);
             m_aborted = true;
         }
         else
@@ -4438,8 +4682,8 @@ void Encoder::configure(x265_param *p)
         p->limitTU = 0;
         x265_log(p, X265_LOG_WARNING, "limit-tu disabled, requires tu-inter-depth > 1\n");
     }
-    bool bIsVbv = m_param->rc.vbvBufferSize > 0 && m_param->rc.vbvMaxBitrate > 0;
-    if (!m_param->bLossless && (m_param->rc.aqMode || bIsVbv || m_param->bAQMotion))
+    bool bIsVbv = p->rc.vbvBufferSize > 0 && p->rc.vbvMaxBitrate > 0;
+    if (!p->bLossless && (p->rc.aqMode || bIsVbv || p->bAQMotion))
     {
         if (p->rc.qgSize < X265_MAX(8, p->minCUSize))
         {
@@ -4453,12 +4697,46 @@ void Encoder::configure(x265_param *p)
         }
     }
     else
-        m_param->rc.qgSize = p->maxCUSize;
+        p->rc.qgSize = p->maxCUSize;
 
-    if (m_param->dynamicRd && (!bIsVbv || !p->rc.aqMode || p->rdLevel > 4))
+    if (p->dynamicRd && (!bIsVbv || !p->rc.aqMode || p->rdLevel > 4))
     {
         p->dynamicRd = 0;
         x265_log(p, X265_LOG_WARNING, "Dynamic-rd disabled, requires RD <= 4, VBV and aq-mode enabled\n");
+    }
+
+    /* Cannot use temporal layers with a picture structure whose DeltaToDivisor is not 1: we would have to drop access units in higher layers
+     * and enforce that structures in higher layers do not hide a frame in the lower layers: it's easier to just forbid it. */
+    if (p->bEnableTemporalSubLayers)
+    {
+        // PF, TB and BT have a DeltaToDivisor = 1 and convey a full frame (or pair of fields)
+        if (p->pictureStructure > PIC_STRUCT_PROGRESSIVE_FRAME && p->pictureStructure != PIC_STRUCT_TOP_BOTTOM && p->pictureStructure != PIC_STRUCT_BOTTOM_TOP)
+        {
+            x265_log(p, X265_LOG_WARNING, "Specified picture structure is not compatible with temporal sub layers. Ignoring the provided pic struct.\n");
+            p->pictureStructure = -1;
+        }
+        if (p->bEnableFrameDuplication)
+        {
+            x265_log(p, X265_LOG_WARNING, "Frame-duplication is not compatible with temporal sub layers. Disabling Frame Duplication.\n");
+            p->bEnableFrameDuplication = 0;
+            p->dupThreshold = 0; // prevent it from being enabled below
+        }
+    }
+
+    if (p->pictureStructure >= 0)
+    {
+        /* reject any configuration that leads to orphaned fields (1, 2, 5, 6, 9, 10, 11, 12) */
+        if (p->pictureStructure >= PIC_STRUCT_COUNT || ((1u << p->pictureStructure) & 0b1111001100110))
+        {
+            x265_log(p, X265_LOG_WARNING, "Invalid or illegal picture structure, ignoring the user picstruct.\n");
+            p->pictureStructure = -1;
+        }
+        else if (p->interlaceMode > 0)
+        {
+            /* structure 3 4 5 6 are meant for progressive encodes displayed on interlaced systems, not interlaced coding */
+            x265_log(p, X265_LOG_WARNING, "pic-struct is ignored with interlace, which sets pic_struct from the field order.\n");
+            p->pictureStructure = -1;
+        }
     }
 
     if (!p->bEnableFrameDuplication && p->dupThreshold && p->dupThreshold != 70)
@@ -4473,31 +4751,42 @@ void Encoder::configure(x265_param *p)
         p->bEnableFrameDuplication = 0;
     }
 
-    if (p->bEnableFrameDuplication && p->pictureStructure != 0 && p->pictureStructure != -1)
+    if (p->bEnableFrameDuplication && p->pictureStructure >= 0)
     {
-        x265_log(p, X265_LOG_WARNING, "Frame-duplication works only with pic_struct = 0. Setting pic-struct = 0.\n");
-        p->pictureStructure = 0;
+        x265_log(p, X265_LOG_WARNING, "Cannot enforce a picture structure with Frame-duplication, ignoring the user picstruct.\n");
+        p->pictureStructure = -1;
     }
 
-    if (m_param->bEnableFrameDuplication && (!bIsVbv || !m_param->bEmitHRDSEI))
+    if (p->rc.bVfrFlag && (p->bEnableFrameDuplication || p->pictureStructure >= 0))
     {
-        x265_log(m_param, X265_LOG_WARNING, "Frame-duplication require NAL HRD and VBV parameters. Disabling frame duplication\n");
-        m_param->bEnableFrameDuplication = 0;
+        x265_log(p, X265_LOG_WARNING, "Cannot use frame duplication or pic-struct with VFR. Disabling both.\n");
+        p->pictureStructure = -1;
+        p->bEnableFrameDuplication = 0;
     }
+
+    if (p->rc.bVfrFlag && p->rc.bStrictCbr)
+    {
+        /* With CBR, the CPB fills non-stop at the maximum rate. Access units must come
+         * regularly to empty it which is not the case with VFR.
+         * we also don't know what the user prefer (CBR or VFR), so it's better to abort. */
+        x265_log(p, X265_LOG_ERROR, "Cannot use VFR with CBR.\n");
+        m_aborted = true;
+    }
+
 #ifdef ENABLE_HDR10_PLUS
-    if (m_param->bDhdr10opt && strlen(m_param->toneMapFile) == 0)
+    if (p->bDhdr10opt && strlen(p->toneMapFile) == 0)
     {
         x265_log(p, X265_LOG_WARNING, "Disabling dhdr10-opt. dhdr10-info must be enabled.\n");
-        m_param->bDhdr10opt = 0;
+        p->bDhdr10opt = 0;
     }
 
-    if (strlen(m_param->toneMapFile))
+    if (strlen(p->toneMapFile))
     {
         if (!x265_fopen(p->toneMapFile, "r"))
         {
             x265_log(p, X265_LOG_ERROR, "Unable to open tone-map file.\n");
             m_bToneMap = 0;
-            m_param->toneMapFile[0] = 0;
+            p->toneMapFile[0] = 0;
             m_aborted = true;
         }
         else
@@ -4506,23 +4795,29 @@ void Encoder::configure(x265_param *p)
     else
         m_bToneMap = 0;
 #else
-    if (strlen(m_param->toneMapFile))
+    if (strlen(p->toneMapFile))
     {
         x265_log(p, X265_LOG_WARNING, "--dhdr10-info disabled. Enable HDR10_PLUS in cmake.\n");
         m_bToneMap = 0;
-        m_param->toneMapFile[0] = 0;
+        p->toneMapFile[0] = 0;
     }
-    else if (m_param->bDhdr10opt)
+    else if (p->bDhdr10opt)
     {
         x265_log(p, X265_LOG_WARNING, "Disabling dhdr10-opt. dhdr10-info must be enabled.\n");
-        m_param->bDhdr10opt = 0;
+        p->bDhdr10opt = 0;
     }
 #endif
+
+    /* enable VUI Frame Field Information */
+    if (p->interlaceMode > 0 || p->pictureStructure >= 0 || p->bEnableFrameDuplication)
+        p->bEmitFrameFieldInfo = 1;
 
     if (p->uhdBluray)
     {
         p->bEnableAccessUnitDelimiters = 1;
         p->vui.aspectRatioIdc = 1;
+        p->bEmitVUIHRDInfo = 1;
+        p->bEmitVUITimingInfo = 1;
         p->bEmitHRDSEI = 1;
         int disableUhdBd = 0;
 
@@ -4542,12 +4837,6 @@ void Encoder::configure(x265_param *p)
         {
             x265_log(p, X265_LOG_WARNING, "uhd-bd: Turning on repeat-headers\n");
             p->bRepeatHeaders = 1;
-        }
-
-        if (p->bOpenGOP)
-        {
-            x265_log(p, X265_LOG_WARNING, "uhd-bd: Turning off open GOP\n");
-            p->bOpenGOP = false;
         }
 
         if (p->bIntraRefresh)
@@ -4608,10 +4897,18 @@ void Encoder::configure(x265_param *p)
             x265_log(p, X265_LOG_ERROR, "uhd-bd: Supported resolutions are 1920x1080 and 3840x2160\n");
             disableUhdBd = 1;
         }
+
+        if (!bIsVbv) /* since HRD is required */
+        {
+            x265_log(p, X265_LOG_ERROR, "uhd-bd: VBV configuration missing.\n");
+            disableUhdBd = 1;
+        }
+
         if (disableUhdBd)
         {
-            p->uhdBluray = 0;
+            /* user explicitely requested UHD BD-compatible output, no reason to continue */
             x265_log(p, X265_LOG_ERROR, "uhd-bd: Disabled\n");
+            m_aborted = true;
         }
     }
     /* set pad size if height is not multiple of the minimum CU size */
@@ -4677,7 +4974,7 @@ void Encoder::configure(x265_param *p)
     if (strlen(p->videoSignalTypePreset))     // Default disabled.
         configureVideoSignalTypePreset(p);
 
-    if (strlen(m_param->toneMapFile) || p->bHDR10Opt || p->bEmitHDR10SEI)
+    if (strlen(p->toneMapFile) || p->bHDR10Opt || p->bEmitHDR10SEI)
     {
         if (!p->bRepeatHeaders)
         {
@@ -4697,7 +4994,7 @@ void Encoder::configure(x265_param *p)
         x265_log(p, X265_LOG_WARNING, "Radl requires closed gop structure. Disabling radl.\n");
     }
 
-    if ((p->chunkStart || p->chunkEnd) && p->bOpenGOP && m_param->bResetZoneConfig)
+    if ((p->chunkStart || p->chunkEnd) && p->bOpenGOP && p->bResetZoneConfig)
     {
         p->chunkStart = p->chunkEnd = 0;
         x265_log(p, X265_LOG_WARNING, "Chunking requires closed gop structure. Disabling chunking.\n");
@@ -4718,33 +5015,33 @@ void Encoder::configure(x265_param *p)
         x265_log(p, X265_LOG_WARNING, "Only zone or zonefile can be used. Enabling only zonefile\n");
     }
 
-    if (m_param->rc.zonefileCount && p->bOpenGOP)
+    if (p->rc.zonefileCount && p->bOpenGOP)
     {
         p->bOpenGOP = 0;
         x265_log(p, X265_LOG_WARNING, "Zone encoding requires closed gop structure. Enabling closed GOP.\n");
     }
 
-    if (m_param->rc.zonefileCount && !p->bRepeatHeaders)
+    if (p->rc.zonefileCount && !p->bRepeatHeaders)
     {
         p->bRepeatHeaders = 1;
         x265_log(p, X265_LOG_WARNING, "Turning on repeat - headers for zone encoding\n");
     }
 
-    if (m_param->bEnableHME)
+    if (p->bEnableHME)
     {
-        if (m_param->sourceHeight < 540)
+        if (p->sourceHeight < 540)
         {
             x265_log(p, X265_LOG_WARNING, "Source height < 540p is too low for HME. Disabling HME.\n");
             p->bEnableHME = 0;
         }
     }
 
-    if (m_param->bEnableHME)
+    if (p->bEnableHME)
     {
-        if (m_param->searchMethod != m_param->hmeSearchMethod[2])
-            m_param->searchMethod = m_param->hmeSearchMethod[2];
-        if (m_param->searchRange != m_param->hmeRange[2])
-            m_param->searchRange = m_param->hmeRange[2];
+        if (p->searchMethod != p->hmeSearchMethod[2])
+            p->searchMethod = p->hmeSearchMethod[2];
+        if (p->searchRange != p->hmeRange[2])
+            p->searchRange = p->hmeRange[2];
     }
 
     if (p->bEnableSBRC && (p->rc.rateControlMode != X265_RC_CRF || (p->rc.vbvBufferSize == 0 || p->rc.vbvMaxBitrate == 0)))
@@ -4772,6 +5069,14 @@ void Encoder::configure(x265_param *p)
     {
         x265_log(p, X265_LOG_WARNING, "Screen Content Coding requies maximum number of references should be atleast greater than 1.Increamenting by one.\n");
         p->maxNumReferences++;
+    }
+
+    /* Warns that x265 will use default HRD timing lengths in the unusual config
+     * with --no-vui-hrd-info or --no-vui-timing-info set */
+    if (p->bEmitHRDSEI && (!p->bEmitVUITimingInfo || !p->bEmitVUIHRDInfo))
+    {
+        x265_log(p, X265_LOG_WARNING, "HRD parameters not signalled in the VUI: Buffering Period and Pic Timing SEIs "
+                                       "rely on external HRD parameters (H.265 D.3.2).\n");
     }
 }
 
@@ -5158,7 +5463,7 @@ void Encoder::readAnalysisFile(x265_analysis_data* analysis, int curPoc, const x
     X265_FREAD(&analysis->satdCost, sizeof(int64_t), 1, m_analysisFileIn, &(picData->satdCost));
     X265_FREAD(&analysis->numCUsInFrame, sizeof(int), 1, m_analysisFileIn, &(picData->numCUsInFrame));
     X265_FREAD(&analysis->numPartitions, sizeof(int), 1, m_analysisFileIn, &(picData->numPartitions));
-    
+
     if (m_param->bDisableLookahead)
     {
         X265_FREAD(&analysis->numCuInHeight, sizeof(uint32_t), 1, m_analysisFileIn, &(picData->numCuInHeight));
@@ -6518,4 +6823,3 @@ fail:
     }
     return false;
 }
-

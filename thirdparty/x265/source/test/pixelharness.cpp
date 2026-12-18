@@ -26,7 +26,133 @@
 #include "primitives.h"
 #include "entropy.h"
 
+#if X265_ARCH_X86
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+#endif
+
 using namespace X265_NS;
+
+#if X265_ARCH_X86
+namespace {
+class SaoGuardedBuffer
+{
+public:
+    uint8_t* data;
+    size_t pageSize;
+
+    SaoGuardedBuffer() : data(NULL), pageSize(0)
+    {
+#if defined(_WIN32)
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        data = static_cast<uint8_t*>(VirtualAlloc(NULL, 2 * pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (data)
+        {
+            DWORD previous;
+            if (!VirtualProtect(data + pageSize, pageSize, PAGE_READONLY, &previous))
+            {
+                VirtualFree(data, 0, MEM_RELEASE);
+                data = NULL;
+            }
+        }
+#else
+        long size = sysconf(_SC_PAGESIZE);
+        if (size <= 0)
+            return;
+        pageSize = (size_t)size;
+        void* mem = mmap(NULL, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem != MAP_FAILED)
+        {
+            data = static_cast<uint8_t*>(mem);
+            if (mprotect(data + pageSize, pageSize, PROT_READ))
+            {
+                munmap(data, 2 * pageSize);
+                data = NULL;
+            }
+        }
+#endif
+    }
+
+    ~SaoGuardedBuffer()
+    {
+        if (data)
+        {
+#if defined(_WIN32)
+            VirtualFree(data, 0, MEM_RELEASE);
+#else
+            munmap(data, 2 * pageSize);
+#endif
+        }
+    }
+
+private:
+    SaoGuardedBuffer(const SaoGuardedBuffer&);
+    SaoGuardedBuffer& operator=(const SaoGuardedBuffer&);
+};
+
+static bool checkSaoBounds(saoCuOrgE2_t refE2, saoCuOrgE2_t optE2,
+                           saoCuOrgE3_t refE3, saoCuOrgE3_t optE3, int ctuWidth)
+{
+    SaoGuardedBuffer refPixels, optPixels, refSigns, optSigns;
+    if (!refPixels.data || !optPixels.data || !refSigns.data || !optSigns.data)
+        return false;
+
+    ALIGN_VAR_16(int8_t, offsets[16]) = { 3, 1, 0, -1, -3 };
+    ALIGN_VAR_16(int8_t, inputSigns[128]);
+    for (int i = 0; i < 128; i++)
+        inputSigns[i] = (int8_t)(i % 3 - 1);
+    for (int i = 0; i < 5; i++)
+        offsets[i] *= 1 << X265_MAX(0, X265_DEPTH - 10);
+
+    for (int trim = 0; trim <= (optE2 ? 2 : 1); trim++)
+    {
+        int end = ctuWidth - trim;
+        for (int start = 0; start <= (optE2 ? 0 : 1); start++)
+        {
+            for (size_t i = 0; i < refPixels.pageSize / sizeof(pixel); i++)
+                reinterpret_cast<pixel*>(refPixels.data)[i] = reinterpret_cast<pixel*>(optPixels.data)[i] = (pixel)((i * 71 + 3) & PIXEL_MAX);
+            for (size_t i = 0; i < refSigns.pageSize; i++)
+                reinterpret_cast<int8_t*>(refSigns.data)[i] = reinterpret_cast<int8_t*>(optSigns.data)[i] = (int8_t)(i % 3) - 1;
+
+            pixel* refRec = reinterpret_cast<pixel*>(refPixels.data + refPixels.pageSize) - end;
+            pixel* optRec = reinterpret_cast<pixel*>(optPixels.data + optPixels.pageSize) - end;
+            int signCount = optE2 ? end + 1 : end - 1;
+            int8_t* refSign = reinterpret_cast<int8_t*>(refSigns.data + refSigns.pageSize) - signCount;
+            int8_t* optSign = reinterpret_cast<int8_t*>(optSigns.data + optSigns.pageSize) - signCount;
+            if (optE2)
+            {
+                refE2(refRec, refSign, inputSigns, offsets, end, 128);
+                optE2(optRec, optSign, inputSigns, offsets, end, 128);
+            }
+            else
+            {
+                refE3(refRec, refSign, offsets, 127, start, end);
+                optE3(optRec, optSign, offsets, 127, start, end);
+            }
+            if (memcmp(refPixels.data, optPixels.data, refPixels.pageSize) ||
+                memcmp(refSigns.data, optSigns.data, refSigns.pageSize))
+                return false;
+        }
+    }
+    return true;
+}
+}
+#endif
+
+/* At HIGH_BIT_DEPTH some cu[] slots are aliases: setupAliasPrimitives() installs
+ * the same trampoline in both tables, so ref == opt and the check can never fail.
+ * Skip those; the copy_pp / sse_ss they forward to is checked directly below. */
+#if HIGH_BIT_DEPTH
+#define TESTABLE(ref, opt) ((opt) && (ref) != (opt))
+#else
+#define TESTABLE(ref, opt) (opt)
+#endif
 
 PixelHarness::PixelHarness()
 {
@@ -68,6 +194,7 @@ PixelHarness::PixelHarness()
         pbuf2[i] = rand() & PIXEL_MAX;
         pbuf3[i] = rand() & PIXEL_MAX;
         pbuf4[i] = rand() & PIXEL_MAX;
+        pbuf5[i] = rand() & PIXEL_MAX;
 
         sbuf1[i] = (rand() % (2 * SMAX + 1)) - SMAX - 1; //max(SHORT_MIN, min(rand(), SMAX));
         sbuf2[i] = (rand() % (2 * SMAX + 1)) - SMAX - 1; //max(SHORT_MIN, min(rand(), SMAX));
@@ -1221,12 +1348,14 @@ bool PixelHarness::check_saoCuOrgE2_t(saoCuOrgE2_t ref[2], saoCuOrgE2_t opt[2])
             for (int i = 0; i < ITERS; i++)
             {
                 int width = 16 * (1 << (id * (rand() % 2 + 1))) - (rand() % 2);
+                if (id && i % 3 == 0)
+                    width = 48 - (i / 3) % 3;
                 int stride = width + 1;
 
                 ref[width > 16](ref_dest, psbuf1 + j, psbuf2 + j, psbuf3 + j, width, stride);
                 checked(opt[width > 16], opt_dest, psbuf4 + j, psbuf2 + j, psbuf3 + j, width, stride);
 
-                if (memcmp(psbuf1 + j, psbuf4 + j, width * sizeof(int8_t)))
+                if (memcmp(psbuf1, psbuf4, BUFFSIZE))
                     return false;
 
                 if (memcmp(ref_dest, opt_dest, 64 * 64 * sizeof(pixel)))
@@ -1238,6 +1367,11 @@ bool PixelHarness::check_saoCuOrgE2_t(saoCuOrgE2_t ref[2], saoCuOrgE2_t opt[2])
         }
     }
 
+#if X265_ARCH_X86
+    for (int width = 16; width <= 64; width += 16)
+        if (opt[width > 16] && !checkSaoBounds(ref[width > 16], opt[width > 16], NULL, NULL, width))
+            return false;
+#endif
     return true;
 }
 
@@ -1267,8 +1401,88 @@ bool PixelHarness::check_saoCuOrgE3_t(saoCuOrgE3_t ref, saoCuOrgE3_t opt)
         j += INCR;
     }
 
+#if X265_ARCH_X86
+    if (!checkSaoBounds(NULL, NULL, ref, opt, 16))
+        return false;
+#endif
     return true;
 }
+
+#if X265_ARCH_ARM64
+static bool checkSaoStatsTail(const EncoderPrimitives& ref, const EncoderPrimitives& opt)
+{
+    const int widths[] = { 4, 5, 6, 7, 8, 15, 16, 17, 31, 32, 33, 59, 60, 63 };
+    const int heights[] = { 1, 2, 5, 8 };
+    const int8_t padding[] = { -8, 6, 7, -7, -6, 127, -128 };
+    const intptr_t stride = MAX_CU_SIZE + 32;
+    pixel rec[stride * 10] = { 0 };
+    int16_t diff[MAX_CU_SIZE * 8];
+    for (size_t i = 0; i < sizeof(diff) / sizeof(diff[0]); i++)
+        diff[i] = 7;
+
+    for (size_t w = 0; w < sizeof(widths) / sizeof(widths[0]); w++)
+    {
+        for (size_t h = 0; h < sizeof(heights) / sizeof(heights[0]); h++)
+        {
+            for (size_t p = 0; p < sizeof(padding) / sizeof(padding[0]); p++)
+            {
+                for (int direction = 0; direction < 4; direction++)
+                {
+                    int32_t stats_ref[5] = { 1, 2, 3, 4, 5 }, stats_vec[5] = { 1, 2, 3, 4, 5 };
+                    int32_t count_ref[5] = { 5, 4, 3, 2, 1 }, count_vec[5] = { 5, 4, 3, 2, 1 };
+                    int8_t up_ref[MAX_CU_SIZE + 32], up_vec[MAX_CU_SIZE + 32];
+                    int8_t tmp_ref[MAX_CU_SIZE + 32], tmp_vec[MAX_CU_SIZE + 32];
+                    memset(up_ref, padding[p], sizeof(up_ref));
+                    memset(up_ref + 16, 0, widths[w]);
+                    memcpy(up_vec, up_ref, sizeof(up_ref));
+                    memset(tmp_ref, padding[p], sizeof(tmp_ref));
+                    memcpy(tmp_vec, tmp_ref, sizeof(tmp_ref));
+
+                    if (direction == 0 && opt.saoCuStatsE0)
+                    {
+                        ref.saoCuStatsE0(diff, rec + 16, stride, widths[w], heights[h], stats_ref, count_ref);
+                        opt.saoCuStatsE0(diff, rec + 16, stride, widths[w], heights[h], stats_vec, count_vec);
+                    }
+                    else if (direction == 1 && opt.saoCuStatsE1)
+                    {
+                        ref.saoCuStatsE1(diff, rec + 16, stride, up_ref + 16,
+                                        widths[w], heights[h], stats_ref, count_ref);
+                        opt.saoCuStatsE1(diff, rec + 16, stride, up_vec + 16,
+                                        widths[w], heights[h], stats_vec, count_vec);
+                    }
+                    else if (direction == 2 && opt.saoCuStatsE2)
+                    {
+                        ref.saoCuStatsE2(diff, rec + 16, stride, up_ref + 16, tmp_ref + 16,
+                                        widths[w], heights[h], stats_ref, count_ref);
+                        opt.saoCuStatsE2(diff, rec + 16, stride, up_vec + 16, tmp_vec + 16,
+                                        widths[w], heights[h], stats_vec, count_vec);
+                    }
+                    else if (direction == 3 && opt.saoCuStatsE3)
+                    {
+                        ref.saoCuStatsE3(diff, rec + 16, stride, up_ref + 16,
+                                        widths[w], heights[h], stats_ref, count_ref);
+                        opt.saoCuStatsE3(diff, rec + 16, stride, up_vec + 16,
+                                        widths[w], heights[h], stats_vec, count_vec);
+                    }
+
+                    for (int edge = 0; edge < 5; edge++)
+                    {
+                        if (stats_ref[edge] != stats_vec[edge] || count_ref[edge] != count_vec[edge])
+                        {
+                            printf("saoCuStatsE%d tail failed: %dx%d, padding=%d, edge=%d, "
+                                   "stats=%d/%d, count=%d/%d (ref/opt)\n",
+                                   direction, widths[w], heights[h], padding[p], edge,
+                                   stats_ref[edge], stats_vec[edge], count_ref[edge], count_vec[edge]);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+#endif
 
 bool PixelHarness::check_saoCuStatsBO_t(saoCuStatsBO_t ref, saoCuStatsBO_t opt)
 {
@@ -1492,7 +1706,14 @@ bool PixelHarness::check_saoCuOrgE3_32_t(saoCuOrgE3_t ref, saoCuOrgE3_t opt)
     {
         int stride = 32 * (rand() % 2 + 1);
         int start = rand() % 2;
-        int end = (32 * (rand() % 2 + 1)) - rand() % 2;
+        int end = 32 * (rand() % 2 + 1) - rand() % 2;
+        if (i % 3 == 0)
+        {
+            end = 48 - (i / 3) % 2;
+            start = (i / 6) % 2;
+        }
+        if (end > stride)
+            stride = 64;
 
         ref(ref_dest, psbuf2 + j, psbuf1 + j, stride, start, end);
         checked(opt, opt_dest, psbuf5 + j, psbuf1 + j, stride, start, end);
@@ -1504,6 +1725,11 @@ bool PixelHarness::check_saoCuOrgE3_32_t(saoCuOrgE3_t ref, saoCuOrgE3_t opt)
         j += INCR;
     }
 
+#if X265_ARCH_X86
+    for (int width = 32; width <= 64; width += 16)
+        if (!checkSaoBounds(NULL, NULL, ref, opt, width))
+            return false;
+#endif
     return true;
 }
 
@@ -2338,9 +2564,16 @@ bool PixelHarness::check_ssimDist(ssimDistortion_t ref, ssimDistortion_t opt)
         int index2 = (i + 10) % TEST_CASES;
         int k1 = rand() % 5, k2 = rand() % 5;
         ref(pixel_test_buff[index] + j, srcStride[k1], pixel_test_buff[index2] + j, dstStride[k2], &ref_dest1, shift, &ref_dest2);
+#if X265_ARCH_ARM64
+        checked(opt, pixel_test_buff[index] + j, srcStride[k1], pixel_test_buff[index2] + j, dstStride[k2], &opt_dest1, shift, &opt_dest2);
+
+        if (opt_dest1 != ref_dest1 || opt_dest2 != ref_dest2)
+#else
+        // Other architectures need assembly review as they fail checked(); one output may also differ.
         opt(pixel_test_buff[index] + j, srcStride[k1], pixel_test_buff[index2] + j, dstStride[k2], &opt_dest1, shift, &opt_dest2);
 
         if (opt_dest1 != ref_dest1 && opt_dest2 != ref_dest2)
+#endif
         {
             return false;
         }
@@ -2362,7 +2595,11 @@ bool PixelHarness::check_normFact(normFactor_t ref, normFactor_t opt, int block)
     {
         int index = i % TEST_CASES;
         ref(pixel_test_buff[index] + j, blockSize, shift, &ref_dest);
+#if X265_ARCH_ARM64
+        checked(opt, pixel_test_buff[index] + j, blockSize, shift, &opt_dest);
+#else
         opt(pixel_test_buff[index] + j, blockSize, shift, &opt_dest);
+#endif
 
         if (opt_dest != ref_dest)
         {
@@ -2458,7 +2695,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
 
     if (part < NUM_CU_SIZES)
     {
-        if (opt.cu[part].sse_pp)
+        if (TESTABLE(ref.cu[part].sse_pp, opt.cu[part].sse_pp))
         {
             if (!check_pixel_sse(ref.cu[part].sse_pp, opt.cu[part].sse_pp))
             {
@@ -2503,7 +2740,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
             }
         }
 
-        if (opt.cu[part].copy_ss)
+        if (TESTABLE(ref.cu[part].copy_ss, opt.cu[part].copy_ss))
         {
             if (!check_copy_ss(ref.cu[part].copy_ss, opt.cu[part].copy_ss))
             {
@@ -2512,7 +2749,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
             }
         }
 
-        if (opt.cu[part].copy_sp)
+        if (TESTABLE(ref.cu[part].copy_sp, opt.cu[part].copy_sp))
         {
             if (!check_copy_sp(ref.cu[part].copy_sp, opt.cu[part].copy_sp))
             {
@@ -2521,7 +2758,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
             }
         }
 
-        if (opt.cu[part].copy_ps)
+        if (TESTABLE(ref.cu[part].copy_ps, opt.cu[part].copy_ps))
         {
             if (!check_copy_ps(ref.cu[part].copy_ps, opt.cu[part].copy_ps))
             {
@@ -2567,7 +2804,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
         }
         if (part < NUM_CU_SIZES)
         {
-            if (opt.chroma[i].cu[part].sse_pp)
+            if (TESTABLE(ref.chroma[i].cu[part].sse_pp, opt.chroma[i].cu[part].sse_pp))
             {
                 if (!check_pixel_sse(ref.chroma[i].cu[part].sse_pp, opt.chroma[i].cu[part].sse_pp))
                 {
@@ -2599,7 +2836,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
                     return false;
                 }
             }
-            if (opt.chroma[i].cu[part].copy_sp)
+            if (TESTABLE(ref.chroma[i].cu[part].copy_sp, opt.chroma[i].cu[part].copy_sp))
             {
                 if (!check_copy_sp(ref.chroma[i].cu[part].copy_sp, opt.chroma[i].cu[part].copy_sp))
                 {
@@ -2607,7 +2844,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
                     return false;
                 }
             }
-            if (opt.chroma[i].cu[part].copy_ps)
+            if (TESTABLE(ref.chroma[i].cu[part].copy_ps, opt.chroma[i].cu[part].copy_ps))
             {
                 if (!check_copy_ps(ref.chroma[i].cu[part].copy_ps, opt.chroma[i].cu[part].copy_ps))
                 {
@@ -2615,7 +2852,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
                     return false;
                 }
             }
-            if (opt.chroma[i].cu[part].copy_ss)
+            if (TESTABLE(ref.chroma[i].cu[part].copy_ss, opt.chroma[i].cu[part].copy_ss))
             {
                 if (!check_copy_ss(ref.chroma[i].cu[part].copy_ss, opt.chroma[i].cu[part].copy_ss))
                 {
@@ -2705,6 +2942,26 @@ bool PixelHarness::testCorrectness(const EncoderPrimitives& ref, const EncoderPr
 
         if (opt.cu[i].psy_cost_pp)
         {
+            if (i == BLOCK_4x4)
+            {
+                ALIGN_VAR_16(pixel, highContrast[16]) =
+                {
+                    PIXEL_MAX, 0, PIXEL_MAX, 0,
+                    0, 0, 0, 0,
+                    0, 0, PIXEL_MAX, PIXEL_MAX,
+                    0, PIXEL_MAX, PIXEL_MAX, 0
+                };
+                ALIGN_VAR_16(pixel, zero[16]) = { 0 };
+                const intptr_t stride = 4;
+                int refCost = ref.cu[i].psy_cost_pp(highContrast, stride, zero, stride);
+                int optCost = (int)checked(opt.cu[i].psy_cost_pp, highContrast, stride, zero, stride);
+                if (refCost != optCost)
+                {
+                    printf("psy_cost_pp[4x4] high-contrast failed: ref=%d opt=%d\n", refCost, optCost);
+                    return false;
+                }
+                reportfail();
+            }
             if (!check_psyCost_pp(ref.cu[i].psy_cost_pp, opt.cu[i].psy_cost_pp))
             {
                 printf("\npsy_cost_pp[%dx%d] failed!\n", 4 << i, 4 << i);
@@ -2845,15 +3102,6 @@ bool PixelHarness::testCorrectness(const EncoderPrimitives& ref, const EncoderPr
         }
     }
 
-    if (opt.frameSubSampleLuma)
-    {
-        if (!check_downscaleluma_t(ref.frameSubSampleLuma, opt.frameSubSampleLuma))
-        {
-            printf("SubSample Luma failed!\n");
-            return false;
-        }
-    }
-
     if (opt.scale1D_128to64[NONALIGNED])
     {
         if (!check_scale1D_pp(ref.scale1D_128to64[NONALIGNED], opt.scale1D_128to64[NONALIGNED]))
@@ -2973,6 +3221,11 @@ bool PixelHarness::testCorrectness(const EncoderPrimitives& ref, const EncoderPr
             return false;
         }
     }
+
+#if X265_ARCH_ARM64
+    if (!checkSaoStatsTail(ref, opt))
+        return false;
+#endif
 
     if (opt.saoCuStatsBO)
     {
@@ -3472,12 +3725,12 @@ void PixelHarness::measureSpeed(const EncoderPrimitives& ref, const EncoderPrimi
         if (opt.cu[i].blockfill_s[NONALIGNED])
         {
             HEADER("blkfill[%dx%d]", 4 << i, 4 << i);
-            REPORT_SPEEDUP(opt.cu[i].blockfill_s[NONALIGNED], ref.cu[i].blockfill_s[NONALIGNED], sbuf1, 64, SHORT_MAX);
+            REPORT_SPEEDUP(opt.cu[i].blockfill_s[NONALIGNED], ref.cu[i].blockfill_s[NONALIGNED], sbuf1, 64, static_cast<int16_t>(SHORT_MAX));
         }
         if (opt.cu[i].blockfill_s[ALIGNED])
         {
             HEADER("blkfill_aligned[%dx%d]", 4 << i, 4 << i);
-            REPORT_SPEEDUP(opt.cu[i].blockfill_s[ALIGNED], ref.cu[i].blockfill_s[ALIGNED], sbuf1, 64, SHORT_MAX);
+            REPORT_SPEEDUP(opt.cu[i].blockfill_s[ALIGNED], ref.cu[i].blockfill_s[ALIGNED], sbuf1, 64, static_cast<int16_t>(SHORT_MAX));
         }
 
         if (opt.cu[i].transpose)
@@ -3566,13 +3819,7 @@ void PixelHarness::measureSpeed(const EncoderPrimitives& ref, const EncoderPrimi
     if (opt.frameInitLowres)
     {
         HEADER0("downscale");
-        REPORT_SPEEDUP(opt.frameInitLowres, ref.frameInitLowres, pbuf2, pbuf1, pbuf2, pbuf3, pbuf4, 64, 64, 64, 64);
-    }
-
-    if (opt.frameSubSampleLuma)
-    {
-        HEADER0("downscaleluma");
-        REPORT_SPEEDUP(opt.frameSubSampleLuma, ref.frameSubSampleLuma, pbuf2, pbuf1, 64, 64, 64, 64);
+        REPORT_SPEEDUP(opt.frameInitLowres, ref.frameInitLowres, pbuf1, pbuf2, pbuf3, pbuf4, pbuf5, 64, 64, 64, 64);
     }
 
     if (opt.scale1D_128to64[NONALIGNED])
@@ -3705,13 +3952,13 @@ void PixelHarness::measureSpeed(const EncoderPrimitives& ref, const EncoderPrimi
     if (opt.planecopy_sp)
     {
         HEADER0("planecopy_sp");
-        REPORT_SPEEDUP(opt.planecopy_sp, ref.planecopy_sp, ushort_test_buff[0], 64, pbuf1, 64, 64, 64, 8, 255);
+        REPORT_SPEEDUP(opt.planecopy_sp, ref.planecopy_sp, ushort_test_buff[0], 64, pbuf1, 64, 64, 64, 8, static_cast<uint16_t>(255));
     }
 
     if (opt.planecopy_sp_shl)
     {
         HEADER0("planecopy_sp_shl");
-        REPORT_SPEEDUP(opt.planecopy_sp_shl, ref.planecopy_sp_shl, ushort_test_buff[0], 64, pbuf1, 64, 64, 64, 8, 255);
+        REPORT_SPEEDUP(opt.planecopy_sp_shl, ref.planecopy_sp_shl, ushort_test_buff[0], 64, pbuf1, 64, 64, 64, 8, static_cast<uint16_t>(255));
     }
 
     if (opt.planecopy_cp)

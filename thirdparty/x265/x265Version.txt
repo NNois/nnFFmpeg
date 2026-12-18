@@ -1,4 +1,4 @@
 #Attribute: 	     Values
-repositorychangeset: e444744
-releasetagdistance: 1
-releasetag: 4.2
+repositorychangeset: 67a3a66
+releasetagdistance: 0
+releasetag: 4.4

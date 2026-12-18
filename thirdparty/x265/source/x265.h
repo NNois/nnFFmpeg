@@ -25,6 +25,7 @@
 #ifndef X265_H
 #define X265_H
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include "x265_config.h"
@@ -32,7 +33,7 @@
 extern "C" {
 #endif
 
-#if _MSC_VER
+#ifdef _MSC_VER
 #pragma warning(disable: 4201) // non-standard extension used (nameless struct/union)
 #endif
 
@@ -183,7 +184,7 @@ typedef struct x265_weight_param
     int      wtPresent;
 }x265_weight_param;
 
-#if X265_DEPTH < 10
+#if defined(X265_DEPTH) && X265_DEPTH < 10
 typedef uint32_t sse_t;
 #else
 typedef uint64_t sse_t;
@@ -320,6 +321,8 @@ typedef struct x265_frame_stats
     int64_t          currTrBitrate;
     double           currTrCRF;
     int              currTrQP;
+    int32_t          frameNoise;       /* noise score at GOP start (selective-mcstf); -1 for non-GOP-start frames */
+    int              isMCSTFEnabled;   /* 1 if MCSTF bilateral filter will be applied to this frame */
 } x265_frame_stats;
 
 typedef struct x265_ctu_info_t
@@ -488,6 +491,7 @@ typedef struct x265_picture
     size_t framesize;
 
     int    height;
+    int    width;
 
     // pts is reordered in the order of encoding.
     int64_t reorderedPts;
@@ -495,12 +499,20 @@ typedef struct x265_picture
     //Dolby Vision RPU metadata
     x265_dolby_vision_rpu rpu;
 
+    /* Field number when bField and interlaceMode are set: 1 for the first field
+     * of a frame, 2 for the second */
     int fieldNum;
 
-    //SEI picture structure message
+    /* Pic Timing SEI picture structure signaling. See PicStruct enumeration.
+     * Requires x265_param.bEmitFrameFieldInfo to be set. Ignored in VFR. */
     uint32_t picStruct;
 
-    int    width;
+    /* Frame duration for VFR encodes. Ignored if x265_param.bVfrFlag is false.
+     * If HRD + VBV is configured, this also sets the picture display duration.
+     * The duration of a single tick is equal to the VUI timebase (fpsDen/fpsNum).
+     * It shall never be zero: x265 will forcefully clamp it to 1.
+     * For different durations in CFR or VFR-in-CFR, use the picStruct field. */
+    uint32_t durationInTicks;
 
     int   layerID;
     int    format;
@@ -566,6 +578,10 @@ typedef enum
 #define X265_CPU_RVV             (1 << 0)   /* RISCV vector */
 #define X265_CPU_ZBB             (1 << 1)   /* RISCV zbb */
 
+/* LOONGARCH */
+#define X265_CPU_LSX             0x0000001
+#define X265_CPU_LASX            0x0000002
+
 /* IBM Power8 */
 #define X265_CPU_ALTIVEC         0x0000001
 
@@ -582,6 +598,10 @@ typedef enum
 #define X265_B_ADAPT_NONE       0
 #define X265_B_ADAPT_FAST       1
 #define X265_B_ADAPT_TRELLIS    2
+
+#define X265_B_PYRAMID_NONE          0
+#define X265_B_PYRAMID_NORMAL        1
+#define X265_B_PYRAMID_HIERARCHICAL  2
 
 #define X265_REF_LIMIT_DEPTH    1
 #define X265_REF_LIMIT_CU       2
@@ -646,6 +666,7 @@ typedef enum
 #define X265_MAX_GOP_CONFIG 3
 #define X265_MAX_GOP_LENGTH 16
 #define MAX_T_LAYERS 7
+#define NOISE_THRESHOLD         40000
 
 #if ENABLE_MULTIVIEW
 #define MAX_VIEWS 2
@@ -1219,7 +1240,8 @@ typedef struct x265_param
      * pictures */
     int       internalCsp;
 
-    /* Numerator and denominator of frame rate */
+    /* Numerator and denominator of frame rate. The reciprocal of the fps
+     * fraction gives the VUI timebase. */
     uint32_t  fpsNum;
     uint32_t  fpsDenom;
 
@@ -1294,9 +1316,16 @@ typedef struct x265_param
      * NAL at the start of every access unit. Default false */
     int       bEnableAccessUnitDelimiters;
 
-    /* Enables the buffering period SEI and picture timing SEI to signal the HRD
+    /* Enables the buffering period SEI and Pic Timing SEI to signal the HRD
      * parameters. Default is disabled */
     int       bEmitHRDSEI;
+
+    /* Sets VUI frame_field_info_present_flag and emits a Pic Timing SEI carrying
+     * x265_picture.picStruct. Enabled forcefully with bEnableFrameDuplication,
+     * interlaceMode or pictureStructure >= 0. It must be enabled if a per-picture
+     * picStruct is set by the user.
+     * API only, connected CLI options set this manually. Default disabled. */
+    int       bEmitFrameFieldInfo;
 
     /* Enables the emission of a user data SEI with the stream headers which
      * describes the encoder version, build info, and parameters. This is
@@ -1355,11 +1384,15 @@ typedef struct x265_param
      * With b-adapt 2 (trellis) a viterbi B path selection is performed */
     int       bFrameAdaptive;
 
-    /* When enabled, the encoder will use the B frame in the middle of each
-     * mini-GOP larger than 2 B frames as a motion reference for the surrounding
+    /* B-pyramid mode. X265_B_PYRAMID_NONE (0): no B frame is used as a reference.
+     * X265_B_PYRAMID_NORMAL (1): the encoder will use the B frame in the middle of
+     * each mini-GOP larger than 2 B frames as a motion reference for the surrounding
      * B frames.  This improves compression efficiency for a small performance
      * penalty.  Referenced B frames are treated somewhere between a B and a P
-     * frame by rate control.  Default is enabled. */
+     * frame by rate control.  X265_B_PYRAMID_HIERARCHICAL (2): the middle B frame
+     * of the mini-GOP is a B-ref from the two anchors, and each half is split the
+     * same way while it has more than two B frames; with --temporal-layers greater
+     * than 2 the same as 1.  Default 1 */
     int       bBPyramid;
 
     /* A value which is added to the cost estimate of B frames in the lookahead.
@@ -1690,17 +1723,17 @@ typedef struct x265_param
      * Default is 0, which is recommended */
     int       crQpOffset;
 
-	/* Specifies the preferred transfer characteristics syntax element in the
-	 * alternative transfer characteristics SEI message (see. D.2.38 and D.3.38 of
-	 * JCTVC-W1005 http://phenix.it-sudparis.eu/jct/doc_end_user/documents/23_San%20Diego/wg11/JCTVC-W1005-v4.zip
-	 * */
-	int       preferredTransferCharacteristics;
-	
-	/*
-	 * Specifies the value for the pic_struc syntax element of the picture timing SEI message (See D2.3 and D3.3)
-	 * of the HEVC spec. for a detailed explanation
-	 * */
-	int       pictureStructure;	
+    /* Specifies the preferred transfer characteristics syntax element in the
+     * alternative transfer characteristics SEI message (see. D.2.38 and D.3.38 of
+     * JCTVC-W1005 http://phenix.it-sudparis.eu/jct/doc_end_user/documents/23_San%20Diego/wg11/JCTVC-W1005-v4.zip
+     * */
+    int       preferredTransferCharacteristics;
+
+    /*
+     * Specifies the value for the pic_struc syntax element of the picture timing SEI message (See D2.3 and D3.3)
+     * of the HEVC spec. for a detailed explanation
+     * */
+    int       pictureStructure;
 
     struct
     {
@@ -1837,7 +1870,7 @@ typedef struct x265_param
         int      bEnableConstVbv;
 
         /* if only the focused frames would be re-encode or not */
-        int       bEncFocusedFramesOnly;
+        int      bEncFocusedFramesOnly;
 
         /* Share the data with stats file or shared memory.
         It must be one of the X265_DATA_SHARE_MODES enum values
@@ -1846,11 +1879,13 @@ typedef struct x265_param
         The stats file mode would be used among the encoders running in sequence.
         The shared memory mode could only be used among the encoders running in parallel.
         Now only the cutree data could be shared among shared memory. More data would be support in the future.*/
-        int       dataShareMode;
+        int      dataShareMode;
 
         /* Unique shared memory name. Required if the shared memory mode enabled. NULL by default */
-        char sharedMemName[X265_MAX_STRING_SIZE];
+        char     sharedMemName[X265_MAX_STRING_SIZE];
 
+        /* Enable VFR encoding. */
+        int      bVfrFlag;
     } rc;
 
     /*== Video Usability Information ==*/
@@ -2183,7 +2218,12 @@ typedef struct x265_param
        Re-init RC history at that point in ABR mode. Default is disabled. */
     int       bEnableFades;
 
-    /* Enable field coding */
+    /* Enable field coding of interlaced input. With the x265 CLI, each input
+     * picture is an interlaced frame that the CLI splits into its two fields.
+     * Applications using the library must pass fields and set fieldNum in each
+     * x265_picture; pic_struct is then derived from fieldNum instead of the
+     * POC, which is still used for pictures with fieldNum 0. Requires
+     * interlaceMode. Default disabled */
     int bField;
 
     /*Emit content light level info SEI*/
@@ -2191,8 +2231,8 @@ typedef struct x265_param
 
     /*
     * Signals picture structure SEI timing message for every frame
-    * picture structure 7 is signalled for frame doubling
-    * picture structure 8 is signalled for frame tripling
+    * picture structure 7 is signalled for frame doubling (PIC_STRUCT_DOUBLING)
+    * picture structure 8 is signalled for frame tripling (PIC_STRUCT_TRIPLING)
     * */
     int       bEnableFrameDuplication;
 
@@ -2334,22 +2374,23 @@ typedef struct x265_param
 
     /*Motion compensated temporal filter*/
     int      bEnableTemporalFilter;
-    double   temporalFilterStrength;
-    /*Search Range for L0, L1 and L2 in MCTF*/
-    int      searchRangeForLayer0;
-    int      searchRangeForLayer1;
-    int      searchRangeForLayer2;
+    int      mcstfFrameRange;
+    /* When enabled, estimate noise at each GOP boundary and skip MCSTF for clean GOPs */
+    int      bSelectiveMCSTF;
 
     /* Threaded ME */
     /* Number of CTUs processed at once when a worker thread picks up a task from ThreadedME. */
     int      tmeTaskBlockSize;
-    
+
     /* Number of rows upto which ThreadedME processes tasks ahead of WPP */
     int      tmeNumBufferRows;
 
+    /* Number of worker threads assigned to the ThreadedME thread pools.
+     * Not configurable by the user. */
+    int      tmeNumThreads;
+
     /*SBRC*/
     int      bEnableSBRC;
-    int mcstfFrameRange;
 
     /*Alpha channel encoding*/
     int      bEnableAlpha;
@@ -2370,6 +2411,73 @@ typedef struct x265_param
 
     /*tune*/
     const char* tune;
+
+    /* === FOVEATED ENCODING PARAMETERS (added for gaze-contingent QP mapping) ===
+     * All zero/NULL = disabled; encoder behavior is bit-for-bit identical to
+     * upstream x265 when foveaDelta == 0 or foveaGazeFile == NULL with no gaze set. */
+
+    /* Gaze fixation point in pixel coordinates. (0,0) = top-left.
+     * Negative means frame center; default -1. Ignored when foveaDelta == 0. */
+    float    foveaGazeX;
+
+    /* Gaze fixation point Y in pixel coordinates.
+     * Negative means frame center; default -1. */
+    float    foveaGazeY;
+
+    /* Maximum QP offset applied at the periphery (positive = lower quality).
+     * 0 = foveated encoding disabled. Recommended range: 5..40. */
+    float    foveaDelta;
+
+    /* Gaussian sigma in pixels defining the foveal quality falloff radius.
+     * 0 = use default (95px = 2.5 degrees visual angle at 60cm / 24-inch monitor). */
+    float    foveaSigma;
+
+    /* Path to a per-frame gaze file (one line per frame: "frame_num x y").
+     * When set, overrides foveaGazeX/foveaGazeY with per-frame values;
+     * negative coordinates in a line mean frame center.
+     * NULL = use static gaze from foveaGazeX/foveaGazeY. */
+    char* foveaGazeFile;
+
+    /* Frame packing arrangement SEI message (H.265 D.2.16): the 3D layout of the
+     * source frames. 3 = side by side, 4 = top and bottom (frame 0 is the left view),
+     * 5 = temporal interleaving (alternate frames are the left and right views).
+     * The first encoded picture is the left view, so an odd --seek swaps the views.
+     * With interlaceMode both fields of a frame belong to the same view. With
+     * bEnableFrameDuplication the view follows the input picture, so a dropped
+     * duplicate does not swap the views of the pictures after it.
+     * Other values are an error.
+     * Types 3 and 4 write the message with each IRAP picture and, with
+     * bIntraRefresh, with the first picture of each refresh cycle; type 5 with
+     * every picture. It is written on the base layer only and cannot be combined with
+     * numViews > 1. Default -1 (disabled). */
+    int      framePacking;
+
+    /* Write user data unregistered SEI payloads (x265_picture.userSEI or
+     * --nalu-file, payload type USER_DATA_UNREGISTERED) verbatim. When enabled,
+     * the first 16 bytes of each payload are the caller's uuid_iso_iec_11578,
+     * followed by user_data_payload_byte; payloads smaller than 16 bytes are
+     * rejected. When disabled, x265 writes its own UUID in front of the payload.
+     * Default 0 (disabled). */
+    int      bUserSEIRaw;
+
+    /* Enable ML-based CTU partition prediction on I-frames. Requires a build
+     * with ENABLE_MLCTUPRED and a CTU size of 64 or 32. Default disabled */
+    int     bEnableMLCTUPred;
+
+    /* Directory containing the ML CTU partition prediction models. If empty,
+     * default locations are searched, see --ml-model-dir. Default empty */
+    char    mlModelDir[X265_MAX_STRING_SIZE];
+
+    /* Scales the QP offsets of the hierarchical B-pyramid layers over their anchors (their
+     * pbratio exponents), in every rate control mode: 0 codes the B frames at the anchor
+     * QP, 1 keeps the offsets derived from --pbratio, above 1 makes them steeper. Range
+     * 0 to 2. Default 1.0 */
+    double   bPyramidQpScale;
+
+    /* Enable the evaluation of intra CUs at the 64x64 size, in addition to the
+     * 32x32 and smaller intra CU sizes. Improves intra compression on large flat
+     * regions at the cost of extra analysis. Default 0 (disabled). */
+    int      bEnableIntra64x64;
 } x265_param;
 
 /* x265_param_alloc:
@@ -2641,7 +2749,7 @@ void x265_csvlog_encode(const x265_param*, const x265_stats *, int padx, int pad
 /* In-place downshift from a bit-depth greater than 8 to a bit-depth of 8, using
  * the residual bits to dither each row. */
 void x265_dither_image(x265_picture *, int picWidth, int picHeight, int16_t *errorBuf, int bitDepth);
-#if ENABLE_LIBVMAF
+#if defined(ENABLE_LIBVMAF) && ENABLE_LIBVMAF
 /* x265_calculate_vmafScore:
  *    returns VMAF score for the input video.
  *    This api must be called only after encoding was done. */
@@ -2713,7 +2821,7 @@ typedef struct x265_api
     void          (*csvlog_encode)(const x265_param*, const x265_stats *, int, int, int, char**);
     void          (*dither_image)(x265_picture*, int, int, int16_t*, int);
     int           (*set_analysis_data)(x265_encoder *encoder, x265_analysis_data *analysis_data, int poc, uint32_t cuBytes);
-#if ENABLE_LIBVMAF
+#if defined(ENABLE_LIBVMAF) && ENABLE_LIBVMAF
     double        (*calculate_vmafscore)(x265_param *, x265_vmaf_data *);
     double        (*calculate_vmaf_framelevelscore)(x265_param *, x265_vmaf_framedata *);
     void          (*vmaf_encoder_log)(x265_encoder*, int, char**, x265_param *, x265_vmaf_data *);
@@ -2779,6 +2887,27 @@ static const char * const x265_api_query_errnames[] = {
     "unable to bind x265_api_query from libx265",
     "libx265 has an invalid bitdepth"
 };
+
+/* Picture Structure conveyed in Pic Timing SEI.
+ * The enumeration is defined in H.265 Table D.2 */
+typedef enum
+{
+    PIC_STRUCT_PROGRESSIVE_FRAME = 0,
+    PIC_STRUCT_FIELD_TOP    = 1,
+    PIC_STRUCT_FIELD_BOTTOM = 2,
+    PIC_STRUCT_TOP_BOTTOM   = 3,
+    PIC_STRUCT_BOTTOM_TOP   = 4,
+    PIC_STRUCT_TOP_BOTTOM_TOP    = 5,
+    PIC_STRUCT_BOTTOM_TOP_BOTTOM = 6,
+    PIC_STRUCT_DOUBLING    = 7,
+    PIC_STRUCT_TRIPLING    = 8,
+    PIC_STRUCT_TOP_PREVBOTTOM = 9,
+    PIC_STRUCT_BOTTOM_PREVTOP = 10,
+    PIC_STRUCT_TOP_NEXTBOTTOM = 11,
+    PIC_STRUCT_BOTTOM_NEXTTOP = 12,
+    PIC_STRUCT_COUNT,
+    PIC_STRUCT_AUTO = PIC_STRUCT_PROGRESSIVE_FRAME,
+} PicStruct;
 
 #ifdef __cplusplus
 }

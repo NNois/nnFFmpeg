@@ -329,9 +329,9 @@ void MotionEstimate::setSourcePU(const Yuv& srcFencYuv, int _ctuAddr, int cuPart
     fref + (m1x) + (m1y) * stride, \
     fref + (m2x) + (m2y) * stride, \
     stride, costs); \
-    costs[0] += p_cost_mvx[(m0x) << 2]; /* no cost_mvy */\
-    costs[1] += p_cost_mvx[(m1x) << 2]; \
-    costs[2] += p_cost_mvx[(m2x) << 2]; \
+    costs[0] += p_cost_mvx[(m0x) * 4]; /* no cost_mvy */\
+    costs[1] += p_cost_mvx[(m1x) * 4]; \
+    costs[2] += p_cost_mvx[(m2x) * 4]; \
     COPY3_IF_LT(bcost, costs[0], bmv.x, m0x, bmv.y, m0y); \
     COPY3_IF_LT(bcost, costs[1], bmv.x, m1x, bmv.y, m1y); \
     COPY3_IF_LT(bcost, costs[2], bmv.x, m2x, bmv.y, m2y); \
@@ -642,6 +642,7 @@ int MotionEstimate::diamondSearch(ReferencePlanes* ref, const MV& mvmin, const M
 
     for (int16_t dist = 1; dist <= 4; dist <<= 1)
     {
+        const MV bmv0 = bmv;
         const int32_t top = omv.y - dist;
         const int32_t bottom = omv.y + dist;
         const int32_t left = omv.x - dist;
@@ -697,10 +698,15 @@ int MotionEstimate::diamondSearch(ReferencePlanes* ref, const MV& mvmin, const M
                 COST_MV(omv.x, bottom);
             }
         }
+
+        if (bmv == bmv0)
+            break;
     }
 
+    omv = bmv;
     for (int16_t dist = 8; dist <= 64; dist += 8)
     {
+        const MV bmv0 = bmv;
         const int32_t top = omv.y - dist;
         const int32_t bottom = omv.y + dist;
         const int32_t left = omv.x - dist;
@@ -772,6 +778,10 @@ int MotionEstimate::diamondSearch(ReferencePlanes* ref, const MV& mvmin, const M
                 }
             }
         }
+
+        if (bmv == bmv0)
+            break;
+        omv = bmv;
     }
     outMV = bmv;
     return bcost;
@@ -995,7 +1005,11 @@ int MotionEstimate::motionEstimate(ReferencePlanes *ref,
 
     pmv = pmv.roundToFPel();
     MV omv = bmv;  // current search origin or starting point
-
+    if (bcost == 0)
+    {
+        outQMv = bmv.toQPel();
+        return mvcost(bmv << 2); // return just the MV cost (no residual)
+    }
     int search = ref->isHMELowres ? (hme ? searchMethodL0 : searchMethodL1) : searchMethod;
     switch (search)
     {
@@ -1015,8 +1029,8 @@ int MotionEstimate::motionEstimate(ReferencePlanes *ref,
             COPY1_IF_LT(bcost, (costs[3] << 4) + 12);
             if (!(bcost & 15))
                 break;
-            bmv.x -= (bcost << 28) >> 30;
-            bmv.y -= (bcost << 30) >> 30;
+            bmv.x -= (int32_t)((uint32_t)bcost << 28) >> 30;
+            bmv.y -= (int32_t)((uint32_t)bcost << 30) >> 30;
             bcost &= ~15;
         }
         while (--i && bmv.checkRange(mvmin, mvmax));
@@ -1301,7 +1315,7 @@ me_hex2:
                 if (dir)
                 {
                     bmv.x = omv.x + i * (dir >> 4);
-                    bmv.y = omv.y + i * ((dir << 28) >> 28);
+                    bmv.y = omv.y + i * ((int32_t)((uint32_t)dir << 28) >> 28);
                 }
             }
         }
@@ -1484,11 +1498,13 @@ me_hex2:
 
         /* Successive elimination by comparing DC before a full SAD,
          * because sum(abs(diff)) >= abs(diff(sum)). */
+        int sad4DeltaX = (horizontalRect && w <= 8) ? (w >> 1) : deltaX;
+        int sad4DeltaY = (verticalRect && h <= 8) ? (h >> 1) : deltaY;
         primitives.pu[tempPartEnum].sad_x4(zero,
                          fenc,
-                         fenc + deltaX,
-                         fenc + deltaY * FENC_STRIDE,
-                         fenc + deltaX + deltaY * FENC_STRIDE,
+                         fenc + sad4DeltaX,
+                         fenc + sad4DeltaY * FENC_STRIDE,
+                         fenc + sad4DeltaX + sad4DeltaY * FENC_STRIDE,
                          FENC_STRIDE,
                          encDC);
 
@@ -1793,8 +1809,8 @@ int MotionEstimate::subpelCompare(ReferencePlanes *ref, const MV& qmv, pixelcmp_
         int csp    = fencPUYuv.m_csp;
         int hshift = fencPUYuv.m_hChromaShift;
         int vshift = fencPUYuv.m_vChromaShift;
-        int mvx = qmv.x << (1 - hshift);
-        int mvy = qmv.y << (1 - vshift);
+        int mvx = (int32_t)((uint32_t)qmv.x << (1 - hshift));
+        int mvy = (int32_t)((uint32_t)qmv.y << (1 - vshift));
         intptr_t fencStrideC = fencPUYuv.m_csize;
 
         intptr_t refStrideC = ref->reconPic->m_strideC;

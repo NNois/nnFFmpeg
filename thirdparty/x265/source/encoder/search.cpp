@@ -83,6 +83,7 @@ bool Search::initSearch(const x265_param& param, ScalingList& scalingList)
 
     m_rdCost.setPsyRdScale(param.psyRd);
     m_rdCost.setSsimRd(param.bSsimRd);
+    m_rdCost.setChromaDistWeight(true); /* the encoder overrides this per tune, see Encoder::m_bChromaDistWeight */
     m_me.init(param.internalCsp);
 
     bool ok = m_quant.init(param.psyRdoq, scalingList, m_entropyCoder);
@@ -166,10 +167,10 @@ bool Search::initSearch(const x265_param& param, ScalingList& scalingList)
         m_qtTempTransformSkipFlag[1] = m_qtTempTransformSkipFlag[2] = NULL;
     }
 
-    CHECKED_MALLOC(m_intraPred, pixel, (32 * 32) * (33 + 3));
-    m_fencScaled = m_intraPred + 32 * 32;
-    m_fencTransposed = m_fencScaled + 32 * 32;
-    m_intraPredAngs = m_fencTransposed + 32 * 32;
+    CHECKED_MALLOC(m_intraPred, pixel, (64 * 64) * (33 + 3));
+    m_fencScaled = m_intraPred + 64 * 64;
+    m_fencTransposed = m_fencScaled + 64 * 64;
+    m_intraPredAngs = m_fencTransposed + 64 * 64;
 
     CHECKED_MALLOC(m_tsCoeff,    coeff_t, MAX_TS_SIZE * MAX_TS_SIZE);
     CHECKED_MALLOC(m_tsResidual, int16_t, MAX_TS_SIZE * MAX_TS_SIZE);
@@ -248,6 +249,7 @@ void Search::puMotionEstimation(const Slice* slice, const CUGeom& cuGeom, CUData
 
     int row = cu.m_cuAddr / m_slice->m_sps->numCuInWidth;
     int col = cu.m_cuAddr % m_slice->m_sps->numCuInWidth;
+    int slotIdx = row * m_slice->m_sps->numCuInWidth + col;
 
     int numMvc = 0;
     for (int puIdx = 0; puIdx < numPart; puIdx++)
@@ -255,7 +257,6 @@ void Search::puMotionEstimation(const Slice* slice, const CUGeom& cuGeom, CUData
         PredictionUnit pu(cu, cuGeom, puIdx);
 
         int pos = finalIdx + puIdx * puOffset;
-        int slotIdx = (col % m_slice->m_sps->numCuInWidth) * m_slice->m_sps->numCuInHeight + row;
 
         InterNeighbourMV neighbours[6];
         if(!isMVP)
@@ -276,6 +277,10 @@ void Search::puMotionEstimation(const Slice* slice, const CUGeom& cuGeom, CUData
                 MV zeroMV[2] = {0,0};
                 const MV* amvp = zeroMV;
                 int mvpIdx = 0;
+
+                PicYuv* recon = slice->m_mref[list][ref].reconPic;
+                int offset = recon->getLumaAddr(cu.m_cuAddr, pu.cuAbsPartIdx + pu.puAbsPartIdx) - recon->getLumaAddr(0);
+                m_me.setSourcePU(fencPic->m_picOrg[0], fencPic->m_stride, offset, pu.width, pu.height, m_param->searchMethod, m_param->subpelRefine);
 
                 bool bLowresMVP = false;
                 if (!isMVP)
@@ -345,16 +350,12 @@ void Search::puMotionEstimation(const Slice* slice, const CUGeom& cuGeom, CUData
                     }
                 }
 
-                PicYuv* recon = slice->m_mref[list][ref].reconPic;
-                int offset = recon->getLumaAddr(cu.m_cuAddr, pu.cuAbsPartIdx + pu.puAbsPartIdx) - recon->getLumaAddr(0);
-
                 if (m_param->searchMethod == X265_SEA)
                 {
                     for (int planes = 0; planes < INTEGRAL_PLANE_NUM; planes++)
                         m_me.integral[planes] = slice->m_refFrameList[list][ref]->m_encData->m_meIntegral[planes] + offset;
                 }
 
-                m_me.setSourcePU(fencPic->m_picOrg[0], fencPic->m_stride, offset, pu.width, pu.height, m_param->searchMethod, m_param->subpelRefine);
                 setSearchRange(cu, mvp, searchRange, mvmin, mvmax);
 
                 if (isMVP)
@@ -643,7 +644,7 @@ void Search::codeCoeffQTChroma(const CUData& cu, uint32_t tuDepth, uint32_t absP
     }
 }
 
-void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, bool bAllowSplit, Cost& outCost, const uint32_t depthRange[2])
+void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, bool bAllowSplit, bool bUseCachedIntraData, const IntraLumaQTCache* fullResult, Cost& outCost, const uint32_t depthRange[2])
 {
     CUData& cu = mode.cu;
     uint32_t fullDepth  = cuGeom.depth + tuDepth;
@@ -667,7 +668,26 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
     pixel*   reconQt = m_rqt[qtLayer].reconQtYuv.getLumaAddr(absPartIdx);
     uint32_t reconQtStride = m_rqt[qtLayer].reconQtYuv.m_size;
 
-    if (mightNotSplit)
+    if (fullResult)
+    {
+        X265_CHECK(mightNotSplit && bUseCachedIntraData, "invalid cached intra TU\n");
+
+        if (mightSplit)
+            m_entropyCoder.store(m_rqt[fullDepth].rqtRoot);
+
+        uint32_t lumaPredMode = cu.m_lumaIntraDir[absPartIdx];
+        pixel* pred = mode.predYuv.getLumaAddr(absPartIdx);
+        uint32_t stride = mode.fencYuv->m_size;
+        predIntraLumaAng(lumaPredMode, pred, stride, log2TrSize);
+
+        bCBF = fullResult->cbf;
+        cu.setTransformSkipSubParts(0, TEXT_LUMA, absPartIdx, fullDepth);
+        cu.setTUDepthSubParts(tuDepth, absPartIdx, fullDepth);
+        cu.setCbfSubParts(bCBF, TEXT_LUMA, absPartIdx, fullDepth);
+        fullCost = fullResult->cost;
+        m_entropyCoder.load(mode.contexts);
+    }
+    else if (mightNotSplit)
     {
         if (mightSplit)
             m_entropyCoder.store(m_rqt[fullDepth].rqtRoot);
@@ -677,11 +697,13 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
         int16_t* residual = m_rqt[cuGeom.depth].tmpResiYuv.getLumaAddr(absPartIdx);
         uint32_t stride   = mode.fencYuv->m_size;
 
-        // init availability pattern
         uint32_t lumaPredMode = cu.m_lumaIntraDir[absPartIdx];
-        IntraNeighbors intraNeighbors;
-        initIntraNeighbors(cu, absPartIdx, tuDepth, true, &intraNeighbors);
-        initAdiPattern(cu, cuGeom, absPartIdx, intraNeighbors, lumaPredMode);
+        if (!bUseCachedIntraData)
+        {
+            IntraNeighbors intraNeighbors;
+            initIntraNeighbors(cu, absPartIdx, tuDepth, true, &intraNeighbors);
+            initAdiPattern(cu, cuGeom, absPartIdx, intraNeighbors, lumaPredMode);
+        }
 
         // get prediction signal
         predIntraLumaAng(lumaPredMode, pred, stride, log2TrSize);
@@ -693,7 +715,7 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
         coeff_t* coeffY       = m_rqt[qtLayer].coeffRQT[0] + coeffOffsetY;
 
         // store original entropy coding status
-        if (bEnableRDOQ)
+        if (bEnableRDOQ && !bUseCachedIntraData)
             m_entropyCoder.estBit(m_entropyCoder.m_estBitsSbac, log2TrSize, true);
         primitives.cu[sizeIdx].calcresidual[stride % 64 == 0](fenc, pred, residual, stride);
 
@@ -793,9 +815,9 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
         for (uint32_t qIdx = 0, qPartIdx = absPartIdx; qIdx < 4; ++qIdx, qPartIdx += qNumParts)
         {
             if (checkTransformSkip)
-                codeIntraLumaTSkip(mode, cuGeom, tuDepth + 1, qPartIdx, splitCost);
+                codeIntraLumaTSkip(mode, cuGeom, tuDepth + 1, qPartIdx, false, splitCost);
             else
-                codeIntraLumaQT(mode, cuGeom, tuDepth + 1, qPartIdx, bAllowSplit, splitCost, depthRange);
+                codeIntraLumaQT(mode, cuGeom, tuDepth + 1, qPartIdx, bAllowSplit, false, NULL, splitCost, depthRange);
 
             cbf |= cu.getCbf(qPartIdx, TEXT_LUMA, tuDepth + 1);
         }
@@ -840,7 +862,13 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
     PicYuv*  reconPic = m_frame->m_reconPic[0];
     pixel*   picReconY = reconPic->getLumaAddr(cu.m_cuAddr, cuGeom.absPartIdx + absPartIdx);
     intptr_t picStride = reconPic->m_stride;
-    primitives.cu[sizeIdx].copy_pp(picReconY, picStride, reconQt, reconQtStride);
+    if (fullResult)
+    {
+        const pixel* cachedRecon = mode.reconYuv.getLumaAddr(absPartIdx);
+        primitives.cu[sizeIdx].copy_pp(picReconY, picStride, cachedRecon, mode.reconYuv.m_size);
+    }
+    else
+        primitives.cu[sizeIdx].copy_pp(picReconY, picStride, reconQt, reconQtStride);
 
     outCost.rdcost     += fullCost.rdcost;
     outCost.distortion += fullCost.distortion;
@@ -848,7 +876,7 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
     outCost.energy     += fullCost.energy;
 }
 
-void Search::codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, Cost& outCost)
+void Search::codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, bool bUseCachedIntraData, Cost& outCost)
 {
     uint32_t fullDepth = cuGeom.depth + tuDepth;
     uint32_t log2TrSize = cuGeom.log2CUSize - tuDepth;
@@ -872,11 +900,13 @@ void Search::codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDep
     uint32_t stride = fencYuv->m_size;
     uint32_t sizeIdx = log2TrSize - 2;
 
-    // init availability pattern
     uint32_t lumaPredMode = cu.m_lumaIntraDir[absPartIdx];
-    IntraNeighbors intraNeighbors;
-    initIntraNeighbors(cu, absPartIdx, tuDepth, true, &intraNeighbors);
-    initAdiPattern(cu, cuGeom, absPartIdx, intraNeighbors, lumaPredMode);
+    if (!bUseCachedIntraData)
+    {
+        IntraNeighbors intraNeighbors;
+        initIntraNeighbors(cu, absPartIdx, tuDepth, true, &intraNeighbors);
+        initAdiPattern(cu, cuGeom, absPartIdx, intraNeighbors, lumaPredMode);
+    }
 
     // get prediction signal
     predIntraLumaAng(lumaPredMode, pred, stride, log2TrSize);
@@ -892,7 +922,7 @@ void Search::codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDep
     // store original entropy coding status
     m_entropyCoder.store(m_rqt[fullDepth].rqtRoot);
 
-    if (bEnableRDOQ)
+    if (bEnableRDOQ && !bUseCachedIntraData)
         m_entropyCoder.estBit(m_entropyCoder.m_estBitsSbac, log2TrSize, true);
 
     int checkTransformSkip = 1;
@@ -1813,7 +1843,7 @@ void Search::encodeIntraInInter(Mode& intraMode, const CUGeom& cuGeom)
     m_entropyCoder.load(m_rqt[cuGeom.depth].cur);
 
     Cost icosts;
-    codeIntraLumaQT(intraMode, cuGeom, 0, 0, false, icosts, tuDepthRange);
+    codeIntraLumaQT(intraMode, cuGeom, 0, 0, false, false, NULL, icosts, tuDepthRange);
     extractIntraResultQT(cu, *reconYuv, 0, 0);
 
     intraMode.lumaDistortion = icosts.distortion;
@@ -1860,7 +1890,7 @@ sse_t Search::estIntraPredQT(Mode &intraMode, const CUGeom& cuGeom, const uint32
     const Yuv* fencYuv = intraMode.fencYuv;
 
     uint32_t depth        = cuGeom.depth;
-    uint32_t initTuDepth  = cu.m_partSize[0] != SIZE_2Nx2N;
+    uint32_t initTuDepth = (cu.m_partSize[0] != SIZE_2Nx2N);
     uint32_t numPU        = 1 << (2 * initTuDepth);
     uint32_t log2TrSize   = cuGeom.log2CUSize - initTuDepth;
     uint32_t tuSize       = 1 << log2TrSize;
@@ -1875,6 +1905,9 @@ sse_t Search::estIntraPredQT(Mode &intraMode, const CUGeom& cuGeom, const uint32
     for (uint32_t puIdx = 0; puIdx < numPU; puIdx++, absPartIdx += qNumParts)
     {
         uint32_t bmode = 0;
+        bool bUseCachedIntraData = false;
+        bool bBestFullResult = false;
+        IntraLumaQTCache bestFullResult;
 
         if (intraMode.cu.m_lumaIntraDir[puIdx] != (uint8_t)ALL_IDX)
             bmode = intraMode.cu.m_lumaIntraDir[puIdx];
@@ -1972,6 +2005,15 @@ sse_t Search::estIntraPredQT(Mode &intraMode, const CUGeom& cuGeom, const uint32
                     if ((modeCosts[mode] < paddedBcost) || ((uint32_t)mode == mpmModes[0])) 
                         /* choose for R-D analysis only if this mode passes cost threshold or matches MPM[0] */
                         updateCandList(mode, modeCosts[mode], maxCandCount, rdModeList, candCostList);
+
+                /* Reference samples and RDOQ bit estimates are invariant across
+                 * the RDO candidates for this PU. */
+                if (m_param->rdoqLevel && log2TrSize <= 5)
+                {
+                    m_entropyCoder.load(m_rqt[depth].cur);
+                    m_entropyCoder.estBit(m_entropyCoder.m_estBitsSbac, log2TrSize, true);
+                }
+                bUseCachedIntraData = log2TrSize <= 5;
             }
 
             /* measure best candidates using simple RDO (no TU splits) */
@@ -1988,10 +2030,23 @@ sse_t Search::estIntraPredQT(Mode &intraMode, const CUGeom& cuGeom, const uint32
 
                 Cost icosts;
                 if (checkTransformSkip)
-                    codeIntraLumaTSkip(intraMode, cuGeom, initTuDepth, absPartIdx, icosts);
+                    codeIntraLumaTSkip(intraMode, cuGeom, initTuDepth, absPartIdx, bUseCachedIntraData, icosts);
                 else
-                    codeIntraLumaQT(intraMode, cuGeom, initTuDepth, absPartIdx, false, icosts, depthRange);
-                COPY2_IF_LT(bcost, icosts.rdcost, bmode, rdModeList[i]);
+                    codeIntraLumaQT(intraMode, cuGeom, initTuDepth, absPartIdx, false, bUseCachedIntraData, NULL, icosts, depthRange);
+
+                if (icosts.rdcost < bcost)
+                {
+                    bcost = icosts.rdcost;
+                    bmode = rdModeList[i];
+                    bBestFullResult = !checkTransformSkip && cu.m_tuDepth[absPartIdx] == initTuDepth;
+                    if (bBestFullResult)
+                    {
+                        bestFullResult.cost = icosts;
+                        bestFullResult.cbf = cu.m_cbf[0][absPartIdx];
+                        extractIntraResultQT(cu, *reconYuv, initTuDepth, absPartIdx);
+                        m_entropyCoder.store(intraMode.contexts);
+                    }
+                }
             }
         }
 
@@ -2003,12 +2058,13 @@ sse_t Search::estIntraPredQT(Mode &intraMode, const CUGeom& cuGeom, const uint32
 
         Cost icosts;
         if (checkTransformSkip)
-            codeIntraLumaTSkip(intraMode, cuGeom, initTuDepth, absPartIdx, icosts);
+            codeIntraLumaTSkip(intraMode, cuGeom, initTuDepth, absPartIdx, bUseCachedIntraData, icosts);
         else
-            codeIntraLumaQT(intraMode, cuGeom, initTuDepth, absPartIdx, true, icosts, depthRange);
+            codeIntraLumaQT(intraMode, cuGeom, initTuDepth, absPartIdx, true, bUseCachedIntraData, bBestFullResult ? &bestFullResult : NULL, icosts, depthRange);
         totalDistortion += icosts.distortion;
 
-        extractIntraResultQT(cu, *reconYuv, initTuDepth, absPartIdx);
+        if (!bBestFullResult || cu.m_tuDepth[absPartIdx] != initTuDepth)
+            extractIntraResultQT(cu, *reconYuv, initTuDepth, absPartIdx);
 
         // set reconstruction for next intra prediction blocks
         if (puIdx != numPU - 1)
@@ -2600,8 +2656,59 @@ void Search::predInterSearch(Mode& interMode, const CUGeom& cuGeom, bool bChroma
 
         getBlkBits((PartSize)cu.m_partSize[0], slice->isInterP(), puIdx, lastMode, m_listSelBits);
         bool bDoUnidir = true;
+        bool useThreadedME = false;
+        bool threadedBidir = false;
+        bool threadedUniL0 = false;
+        bool threadedUniL1 = false;
+        MEData threadedMEData;
 
         cu.getNeighbourMV(puIdx, pu.puAbsPartIdx, interMode.interNeighbours);
+        if (m_param->bThreadedME)
+        {
+            int cuSize = 1 << cu.m_log2CUSize[0];
+            int lookupWidth = pu.width;
+            int lookupHeight = pu.height;
+            bool isAmp = cu.m_partSize[0] >= SIZE_2NxnU;
+
+            if (isAmp)
+            {
+                if (cu.m_partSize[0] == SIZE_2NxnU || cu.m_partSize[0] == SIZE_2NxnD)
+                    lookupHeight = puIdx ? (pu.width - pu.height) : pu.height;
+                else
+                    lookupWidth = puIdx ? (pu.height - pu.width) : pu.width;
+            }
+
+            if (lookupWidth + lookupHeight <= 2 * MAX_CU_SIZE)
+            {
+                int startIdx = g_puStartIdx[lookupWidth + lookupHeight][static_cast<int>(cu.m_partSize[0])];
+                int alignWidth = isAmp ? cuSize : pu.width;
+                int alignHeight = isAmp ? cuSize : pu.height;
+                int numPUX = m_param->maxCUSize / alignWidth;
+                int numPUY = m_param->maxCUSize / alignHeight;
+                int puOffset = isAmp ? (puIdx * numPUX * numPUY) : (cu.m_partSize[0] == SIZE_2NxN ? (puIdx * numPUX) : puIdx);
+                int relX = (cu.m_cuPelX / alignWidth) % numPUX;
+                int relY = (cu.m_cuPelY / alignHeight) % numPUY;
+                int index = startIdx + (relY * numPUX + relX) + puOffset;
+
+                if (index >= 0 && index < MAX_NUM_PUS_PER_CTU)
+                {
+                    int row = cu.m_cuAddr / m_slice->m_sps->numCuInWidth;
+                    int col = cu.m_cuAddr % m_slice->m_sps->numCuInWidth;
+                    int slotIdx = row * m_slice->m_sps->numCuInWidth + col;
+
+                    threadedMEData = slice->m_ctuMV[slotIdx * MAX_NUM_PUS_PER_CTU + index];
+
+                    bool validL0 = threadedMEData.ref[0] >= 0 && threadedMEData.ref[0] < numRefIdx[0];
+                    bool validL1 = numPredDir > 1 && threadedMEData.ref[1] >= 0 && threadedMEData.ref[1] < numRefIdx[1];
+
+                    threadedBidir = validL0 && validL1;
+                    threadedUniL0 = validL0 && threadedMEData.ref[1] == REF_NOT_VALID;
+                    threadedUniL1 = validL1 && threadedMEData.ref[0] == REF_NOT_VALID;
+                    useThreadedME = threadedBidir || threadedUniL0 || threadedUniL1;
+                }
+            }
+        }
+
         /* Uni-directional prediction */
         if ((m_param->analysisLoadReuseLevel > 1 && m_param->analysisLoadReuseLevel != 10)
             || (m_param->analysisMultiPassRefine && m_param->rc.bStatRead) || (m_param->bAnalysisType == AVC_INFO) || (useAsMVP))
@@ -2773,7 +2880,7 @@ void Search::predInterSearch(Mode& interMode, const CUGeom& cuGeom, bool bChroma
             /* if no peer threads were bonded, fall back to doing unidirectional
              * searches ourselves without overhead of singleMotionEstimation() */
         }
-        if (bDoUnidir && !m_param->bThreadedME)
+        if (bDoUnidir && (!m_param->bThreadedME || !useThreadedME))
         {
             interMode.bestME[puIdx][0].ref = interMode.bestME[puIdx][1].ref = -1;
             uint32_t refMask = refMasks[puIdx] ? refMasks[puIdx] : (uint32_t)-1;
@@ -2885,7 +2992,7 @@ void Search::predInterSearch(Mode& interMode, const CUGeom& cuGeom, bool bChroma
 
         if (slice->isInterB() && !cu.isBipredRestriction() &&  /* biprediction is possible for this PU */
             cu.m_partSize[pu.puAbsPartIdx] != SIZE_2Nx2N &&    /* 2Nx2N biprediction is handled elsewhere */
-            bestME[0].cost != MAX_UINT && bestME[1].cost != MAX_UINT && !m_param->bThreadedME)
+            bestME[0].cost != MAX_UINT && bestME[1].cost != MAX_UINT && (!m_param->bThreadedME || !useThreadedME))
         {
             bidir[0] = bestME[0];
             bidir[1] = bestME[1];
@@ -2991,65 +3098,28 @@ void Search::predInterSearch(Mode& interMode, const CUGeom& cuGeom, bool bChroma
         bool uniL0 = false;
         bool uniL1 = false;
 
-        if (m_param->bThreadedME)
+        if (useThreadedME)
         {
-            int cuSize = 1 << cu.m_log2CUSize[0];
+            bestME[0].ref = threadedMEData.ref[0];
+            bestME[1].ref = threadedMEData.ref[1];
 
-            int lookupWidth = pu.width;
-            int lookupHeight = pu.height;
+            isBidir = threadedBidir;
+            uniL0 = threadedUniL0;
+            uniL1 = threadedUniL1;
 
-            bool isAmp = cu.m_partSize[0] >= SIZE_2NxnU;
-
-            if (isAmp)
-            {
-                if (cu.m_partSize[0] == SIZE_2NxnU || cu.m_partSize[0] == SIZE_2NxnD)
-                    lookupHeight = (puIdx) ? (pu.width - pu.height) : pu.height;
-                else
-                    lookupWidth = (puIdx) ? (pu.height - pu.width) : pu.width;
-            }
-
-            int startIdx = g_puStartIdx[lookupWidth + lookupHeight][static_cast<int>(cu.m_partSize[0])];
-
-            int alignWidth = isAmp ? cuSize : pu.width;
-            int alignHeight = isAmp ? cuSize : pu.height;
-
-            int numPUX = m_param->maxCUSize / alignWidth;
-            int numPUY = m_param->maxCUSize / alignHeight;
-
-            int puOffset = isAmp ? (puIdx * numPUX * numPUY) : (cu.m_partSize[0] == SIZE_2NxN ? (puIdx * numPUX) : puIdx);
- 
-            int relX = (cu.m_cuPelX / alignWidth) % numPUX;
-            int relY = (cu.m_cuPelY / alignHeight) % numPUY;
-
-            int index = startIdx + (relY * numPUX + relX) + puOffset;
-
-            int row = cu.m_cuAddr / m_slice->m_sps->numCuInWidth;
-            int col = cu.m_cuAddr % m_slice->m_sps->numCuInWidth;
-
-            int slotIdx = (col % m_slice->m_sps->numCuInWidth) * m_slice->m_sps->numCuInHeight + row;
-
-            MEData meData = slice->m_ctuMV[slotIdx * MAX_NUM_PUS_PER_CTU + index];
-
-            bestME[0].ref = meData.ref[0];
-            bestME[1].ref = meData.ref[1];
-
-            isBidir = (bestME[0].ref >= 0 && bestME[1].ref >= 0);
-            uniL0 = (bestME[0].ref >= 0 && bestME[1].ref == REF_NOT_VALID);
-            uniL1 = (bestME[1].ref >= 0 && bestME[0].ref == REF_NOT_VALID);
-
-            if(isBidir)
+            if (isBidir)
             {
                 cu.getPMV(interMode.interNeighbours, 0, bestME[0].ref, interMode.amvpCand[0][bestME[0].ref], mvc);
                 cu.getPMV(interMode.interNeighbours, 1, bestME[1].ref, interMode.amvpCand[1][bestME[1].ref], mvc);
 
-                bidir[0].mv = meData.mv[0];
-                bidir[1].mv = meData.mv[1];
+                bidir[0].mv = threadedMEData.mv[0];
+                bidir[1].mv = threadedMEData.mv[1];
                 bidir[0].mvp = interMode.amvpCand[0][bestME[0].ref][0];
                 bidir[1].mvp = interMode.amvpCand[1][bestME[1].ref][0];
-                bidir[0].mvCost = meData.mvCost[0];
-                bidir[1].mvCost = meData.mvCost[1];
-                bidirCost = meData.cost;
-                bidirBits = meData.bits;
+                bidir[0].mvCost = threadedMEData.mvCost[0];
+                bidir[1].mvCost = threadedMEData.mvCost[1];
+                bidirCost = threadedMEData.cost;
+                bidirBits = threadedMEData.bits;
 
                 bestCost = bidirCost;
             }
@@ -3057,11 +3127,11 @@ void Search::predInterSearch(Mode& interMode, const CUGeom& cuGeom, bool bChroma
             {
                 cu.getPMV(interMode.interNeighbours, 0, bestME[0].ref, interMode.amvpCand[0][bestME[0].ref], mvc);
 
-                bestME[0].mv = meData.mv[0];
+                bestME[0].mv = threadedMEData.mv[0];
                 bestME[0].mvp = interMode.amvpCand[0][bestME[0].ref][0];
-                bestME[0].mvCost = meData.mvCost[0];
-                bestME[0].cost = meData.cost;
-                bestME[0].bits = meData.bits;
+                bestME[0].mvCost = threadedMEData.mvCost[0];
+                bestME[0].cost = threadedMEData.cost;
+                bestME[0].bits = threadedMEData.bits;
 
                 bestCost = bestME[0].cost;
             }
@@ -3069,16 +3139,14 @@ void Search::predInterSearch(Mode& interMode, const CUGeom& cuGeom, bool bChroma
             {
                 cu.getPMV(interMode.interNeighbours, 1, bestME[1].ref, interMode.amvpCand[1][bestME[1].ref], mvc);
 
-                bestME[1].mv = meData.mv[1];
+                bestME[1].mv = threadedMEData.mv[1];
                 bestME[1].mvp = interMode.amvpCand[1][bestME[1].ref][0];
-                bestME[1].mvCost = meData.mvCost[1];
-                bestME[1].cost = meData.cost;
-                bestME[1].bits = meData.bits;
+                bestME[1].mvCost = threadedMEData.mvCost[1];
+                bestME[1].cost = threadedMEData.cost;
+                bestME[1].bits = threadedMEData.bits;
 
                 bestCost = bestME[1].cost;
             }
-            else
-                x265_log(NULL, X265_LOG_ERROR, "Invalid ME mode");
 
             if (mrgCost < bestCost)
                 isMerge = true;
@@ -4934,6 +5002,11 @@ void Search::getBlkBits(PartSize cuMode, bool bPSlice, int partIdx, uint32_t las
 /* Check if using an alternative MVP would result in a smaller MVD + signal bits */
 const MV& Search::checkBestMVP(const MV* amvpCand, const MV& mv, int& mvpIdx, uint32_t& outBits, uint32_t& outCost) const
 {
+    /* A zero MVD is already minimal; identical predictors cannot improve it either.
+     * Keep the current predictor on ties, as in the bit-cost comparison below. */
+    if (mv == amvpCand[mvpIdx] || amvpCand[0] == amvpCand[1])
+        return amvpCand[mvpIdx];
+
     int diffBits = m_me.bitcost(mv, amvpCand[!mvpIdx]) - m_me.bitcost(mv, amvpCand[mvpIdx]);
     if (diffBits < 0)
     {

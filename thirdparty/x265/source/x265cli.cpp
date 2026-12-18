@@ -28,6 +28,12 @@
 #include "x265cli.h"
 #include "svt.h"
 
+#include <cmath>
+#include <climits>
+
+/* --keyint with --vfr-file when unspecified: x265's 250 frames at a nominal 25 fps */
+#define VFR_DEFAULT_KEYINT_SECS 10.0
+
 #define START_CODE 0x00000001
 #define START_CODE_BYTES 4
 
@@ -66,7 +72,7 @@ namespace X265_NS {
         H0("\nInput Options:\n");
         H0("   --input <filename>            Raw YUV or Y4M input file name. `-` for stdin\n");
         H1("   --y4m                         Force parsing of input stream as YUV4MPEG2 regardless of file extension\n");
-        H0("   --fps <float|rational>        Source frame rate (float or num/denom), auto-detected if Y4M\n");
+        H0("   --fps <integer|float|num/den> Source frame rate, auto-detected if Y4M. Defines the bitstream timescale.\n");
         H0("   --input-res WxH               Source picture size [w x h], auto-detected if Y4M\n");
         H1("   --input-depth <integer>       Bit-depth of input file. Default 8\n");
         H1("   --input-csp <string>          Chroma subsampling, auto-detected if Y4M\n");
@@ -84,8 +90,8 @@ namespace X265_NS {
         H0("   --nalu-file <filename>        Text file containing SEI messages in the following format : <POC><space><PREFIX><space><NAL UNIT TYPE>/<SEI TYPE><space><SEI Payload>\n");
         H0("-f/--frames <integer>            Maximum number of frames to encode. Default all\n");
         H0("   --seek <integer>              First frame to encode\n");
-        H1("   --[no-]interlace <bff|tff>    Indicate input pictures are interlace fields in temporal order. Default progressive\n");
-        H0("   --[no-]field                  Enable or disable field coding. Default %s\n", OPT(param->bField));
+        H1("   --[no-]interlace <bff|tff>    Input pictures are interlaced fields in temporal order (use --field for interlaced frames). Default progressive\n");
+        H0("   --[no-]field                  Input pictures are interlaced frames. Split each into two fields (use with --interlace). Default %s\n", OPT(param->bField));
         H1("   --dither                      Enable dither if downscaling to 8 bit pixels. Default disabled\n");
         H0("   --[no-]copy-pic               Copy buffers of input picture in the frame. Default %s\n", OPT(param->bCopyPicToFrame));
         H0("\nQuality reporting metrics:\n");
@@ -106,6 +112,8 @@ namespace X265_NS {
         H0("   --[no-]pmode                  Parallel mode analysis. Deprecated from release 4.1. Default %s\n", OPT(param->bDistributeModeAnalysis));
         H0("   --[no-]pme                    Parallel motion estimation. Deprecated from release 4.1. Default %s\n", OPT(param->bDistributeMotionEstimation));
         H0("   --[no-]threaded-me            Enables standalone multi-threaded module for motion estimation at CTU level. Default %s\n", OPT(param->bThreadedME));
+        H0("   --[no-]ml-ctu-pred            Enable ML based CTU partition prediction on I-frames. Default %s\n", OPT(param->bEnableMLCTUPred));
+        H1("   --ml-model-dir <dir>          Directory containing the ML CTU partition prediction models. Default: auto\n");
         H0("   --[no-]asm <bool|int|string>  Override CPU detection. Default: auto\n");
         H0("\nPresets:\n");
         H0("-p/--preset <string>             Trade off performance for compression efficiency. Default medium\n");
@@ -173,12 +181,13 @@ namespace X265_NS {
         H0("   --[no-]constrained-intra      Constrained intra prediction (use only intra-coded reference pixels) Default %s\n", OPT(param->bEnableConstrainedIntra));
         H0("   --[no-]b-intra                Enable intra in B frames in veryslow presets. Default %s\n", OPT(param->bIntraInBFrames));
         H0("   --[no-]fast-intra             Enable faster search method for angular intra predictions. Default %s\n", OPT(param->bEnableFastIntra));
+        H0("   --[no-]intra-64x64            Enable evaluating intra CU size 64x64. Default %s\n", OPT(param->bEnableIntra64x64));
         H0("   --rdpenalty <0..2>            penalty for 32x32 intra TU in non-I slices. 0:disabled 1:RD-penalty 2:maximum. Default %d\n", param->rdPenalty);
         H0("\nSlice decision options:\n");
         H0("   --[no-]open-gop               Enable open-GOP, allows I slices to be non-IDR. Default %s\n", OPT(param->bOpenGOP));
         H0("   --cra-nal                     Force nal type to CRA to all frames except the first frame, works only with keyint 1. Default %s\n", OPT(param->craNal));
-        H0("-I/--keyint <integer>            Max IDR period in frames. -1 for infinite-gop. Default %d\n", param->keyframeMax);
-        H0("-i/--min-keyint <integer>        Scenecuts closer together than this are coded as I, not IDR. Default: auto\n");
+        H0("-I/--keyint <integer|float>(s)     Max IDR period in clock ticks, or in seconds with an 's' suffix (e.g. 2.5s). -1 for infinite-gop. Default %d, %gs with --vfr-file\n", param->keyframeMax, VFR_DEFAULT_KEYINT_SECS);
+        H0("-i/--min-keyint <integer|float>(s) Scenecuts closer together than this are coded as I, not IDR. Ticks, or seconds with an 's' suffix. Default: auto\n");
         H0("   --gop-lookahead <integer>     Extends gop boundary if a scenecut is found within this from keyint boundary. Default 0\n");
         H0("   --no-scenecut                 Disable adaptive I-frame decision\n");
         H0("   --scenecut <integer>          How aggressively to insert extra I-frames. Default %d\n", param->scenecutThreshold);
@@ -201,7 +210,8 @@ namespace X265_NS {
         H0("-b/--bframes <0..16>             Maximum number of consecutive b-frames. Default %d\n", param->bframes);
         H1("   --bframe-bias <integer>       Bias towards B frame decisions. Default %d\n", param->bFrameBias);
         H0("   --b-adapt <0..2>              0 - none, 1 - fast, 2 - full (trellis) adaptive B frame scheduling. Default %d\n", param->bFrameAdaptive);
-        H0("   --[no-]b-pyramid              Use B-frames as references. Default %s\n", OPT(param->bBPyramid));
+        H0("   --b-pyramid <0..2>            Use B-frames as references. 0 - none, 1 - normal, 2 - hierarchical. Default %d\n", param->bBPyramid);
+        H1("   --b-pyramid-qp-scale <float>  Scale the QP offsets of the B-pyramid layers, 0 to 2. Default %.2f\n", param->bPyramidQpScale);
         H1("   --qpfile <string>             Force frametypes and QPs for some or all frames\n");
         H1("                                 Format of each line: framenumber frametype QP\n");
         H1("                                 QP is optional (none lets x265 choose). Frametypes: I,i,K,P,B,b.\n");
@@ -307,6 +317,12 @@ namespace X265_NS {
         H1("                                 Comma is considered to be white-space\n");
         H0("   --max-ausize-factor <float>   This value controls the maximum AU size defined in the specification.\n");
         H0("                                 It represents the percentage of maximum AU size used. Default %.1f\n", param->maxAUSizeFactor);
+        H0("\nFoveated encoding options (gaze-contingent per-QG QP mapping):\n");
+        H0("   --fovea-gaze <x,y>            Static gaze fixation in pixels (e.g. 960,540). Negative values mean frame center. Default -1,-1 (center).\n");
+        H0("   --fovea-delta <float>         Max QP offset at periphery (0=disabled, range 5..40). Default 0.\n");
+        H0("   --fovea-sigma <float>         Gaussian sigma in pixels (0=auto: 95px = 2.5 deg @ 60cm/24in). Default 0.\n");
+        H0("   --fovea-gaze-file <path>      Per-frame gaze file (format: 'frame_num x y', one per line). Overrides --fovea-gaze.\n");
+        H0("                                 Negative coordinates in a line mean frame center.\n");
         H0("\nLoop filters (deblock and SAO):\n");
         H0("   --[no-]deblock                Enable Deblocking Loop Filter, optionally specify tC: Beta offsets Default %s\n", OPT(param->bEnableLoopFilter));
         H0("   --[no-]sao                    Enable Sample Adaptive Offset. Default %s\n", OPT(param->bEnableSAO));
@@ -368,13 +384,27 @@ namespace X265_NS {
         H0("   --[no-]info                   Emit SEI identifying encoder and parameters. Default %s\n", OPT(param->bEmitInfoSEI));
         H0("   --[no-]hrd                    Enable HRD parameters signaling. Default %s\n", OPT(param->bEmitHRDSEI));
         H0("   --[no-]idr-recovery-sei       Emit recovery point infor SEI at each IDR frame \n");
+        H0("   --[no-]sei-udu-raw            Write user data unregistered SEI payloads verbatim (first 16 bytes are the caller's UUID). Default %s\n", OPT(param->bUserSEIRaw));
         H0("   --temporal-layers             Enable a temporal sublayer for unreferenced B frames. Default %s\n", OPT(param->bEnableTemporalSubLayers));
         H0("   --[no-]aud                    Emit access unit delimiters at the start of each access unit. Default %s\n", OPT(param->bEnableAccessUnitDelimiters));
         H0("   --[no-]eob                    Emit end of bitstream nal unit at the end of the bitstream. Default %s\n", OPT(param->bEnableEndOfBitstream));
         H0("   --[no-]eos                    Emit end of sequence nal unit at the end of every coded video sequence. Default %s\n", OPT(param->bEnableEndOfSequence));
         H1("   --hash <integer>              Decoded Picture Hash SEI 0: disabled, 1: MD5, 2: CRC, 3: Checksum. Default %d\n", param->decodedPictureHashSEI);
         H0("   --atc-sei <integer>           Emit the alternative transfer characteristics SEI message where the integer is the preferred transfer characteristic. Default disabled\n");
-        H0("   --pic-struct <integer>        Set the picture structure and emit it in the picture timing SEI message. Values in the range 0..12. See D.3.3 of the HEVC spec. for a detailed explanation.\n");
+        H0("   --frame-packing <integer>     Emit the frame packing arrangement SEI message for stereoscopic video. Other values are an error. Default disabled\n");
+        H0("                                   - 3: side by side - left view on the left, right view on the right\n");
+        H0("                                   - 4: top and bottom - left view on top, right view on the bottom\n");
+        H0("                                   - 5: temporal interleaving - alternate frames are the left and right views. The first encoded picture is the left view\n");
+        H0("                                   An odd --seek swaps the views. With --interlace both fields of a frame belong to the same view\n");
+        H0("                                   With --frame-dup the view follows the input picture, so a dropped duplicate does not swap the views\n");
+        H0("   --pic-struct <integer>        Specify a unique picture structure to emit in every frames' picture timing SEI message. Values in the range 0..12. See D.3.3 of the HEVC spec. for a detailed explanation.\n");
+        H0("   --psfile <filename>           PicStruct file specifying the picture structure for some or all frames.\n");
+        H0("                                 Format of each line: framenum ffo picstruct.\n");
+        H0("                                 ffo is the frame field order (0: progressive, 1: bff, 2: tff) and shall match the encode settings.\n");
+        H0("                                 picstruct value, from H.265 Table D.2 enumeration, shall be compatible with the encode settings.\n");
+        H0("   --prepulldown-fps <integer|float|num/den>  Specify the FPS to pulldown from. The FPS to pulldown to is set by --fps.\n");
+        H0("                                              E.g. --prepulldown-fps 24000/1001 --fps 60000/1001 for 6:4 pulldown.\n");
+        H0("                                              Fractions should be preferred to avoid temporal drift with rounding. Requires VBV + HRD config.\n");
         H0("   --log2-max-poc-lsb <integer>  Maximum of the picture order count\n");
         H0("   --[no-]vui-timing-info        Emit VUI timing information in the bitstream. Default %s\n", OPT(param->bEmitVUITimingInfo));
         H0("   --[no-]vui-hrd-info           Emit VUI HRD information in the bitstream. Default %s\n", OPT(param->bEmitVUIHRDInfo));
@@ -390,6 +420,8 @@ namespace X265_NS {
         H0("   --[no-]frame-dup              Enable Frame duplication. Default %s\n", OPT(param->bEnableFrameDuplication));
         H0("   --dup-threshold <integer>     PSNR threshold for Frame duplication. Default %d\n", param->dupThreshold);
         H0("   --[no-]mcstf                  Enable GOP-based temporal filter. Default %d\n", param->bEnableTemporalFilter);
+        H0("   --mcstf-ref-range <0..4>      Maximum number of range for MCSTF. Default %d\n", param->mcstfFrameRange);
+        H0("   --[no-]selective-mcstf        Skip MCSTF for GOPs estimated as clean (low noise). Default %d\n", param->bSelectiveMCSTF);
 #if ENABLE_ALPHA
         H0("   --alpha                       Enable alpha channel support. Default %d\n", param->bEnableAlpha);
 #endif
@@ -435,6 +467,10 @@ namespace X265_NS {
         H0("\nSEI Message Options\n");
         H0("   --film-grain <filename>       File containing Film Grain Characteristics to be written as a SEI Message\n");
         H0("   --aom-film-grain <filename>   File containing Aom Film Grain Characteristics to be written as a SEI Message\n");
+        H0("   --vfr-file <filename>         File containing timing information. Forces the VUI timescale to 1000/1 and enables VFR encoding.\n");
+        H0("                                  Two formats are supported: timescales v1 or timestamp v2. These have, per line:\n");
+        H0("                                  - timescale v1: specify the framerate from a frame onward: <source POC=int> <fps=int|num/den>\n");
+        H0("                                  - timestamp v2: specify each frame's presentation time: <duration_ms=int|float>\n");
         H0("   --[no-]frame-rc              Enable configuring Rate Control parameters(QP, CRF or Bitrate) at frame level.Default 0\n"
            "                                Enable this option only when planning to invoke the API function x265_encoder_reconfig to configure Rate Control parameters\n");
 #undef OPT
@@ -465,6 +501,11 @@ namespace X265_NS {
                 recon[i]->release();
             recon[i] = NULL;
         }
+        if (psfile)
+            fclose(psfile);
+        psfile = NULL;
+        delete timeInput;
+        timeInput = NULL;
         if (qpfile)
             fclose(qpfile);
         qpfile = NULL;
@@ -481,6 +522,10 @@ namespace X265_NS {
         if (output)
             output->release();
         output = NULL;
+
+        if (param && param->foveaGazeFile)
+            free(param->foveaGazeFile);
+
         if (param && api)
         {
             api->param_free(param);
@@ -497,7 +542,7 @@ namespace X265_NS {
         }
    }
 
-    void CLIOptions::printStatus(uint32_t frameNum)
+    void CLIOptions::printStatus(uint32_t frameNum, x265_encoder* encoder)
     {
         char buf[200];
         int64_t time = x265_mdate();
@@ -507,7 +552,10 @@ namespace X265_NS {
 
         int64_t elapsed = time - startTime;
         double fps = elapsed > 0 ? frameNum * 1000000. / elapsed : 0;
-        float bitrate = 0.008f * totalbytes * (param->fpsNum / param->fpsDenom) / ((float)frameNum);
+        /* the encoder knows the duration of the output pictures (VFR, pulldown), the CLI does not */
+        x265_stats stats;
+        api->encoder_get_stats(encoder, &stats, sizeof(stats));
+        double bitrate = stats.bitrate;
         if (framesToBeEncoded)
         {
             int eta = (int)(elapsed * (framesToBeEncoded - frameNum) / ((int64_t)frameNum * 1000000));
@@ -522,6 +570,60 @@ namespace X265_NS {
         SetConsoleTitle(buf);
         fflush(stderr); // needed in windows
         prevUpdateTime = time;
+    }
+
+    /* A duration in seconds: a positive decimal number with an 's' suffix, e.g. "2.5s".
+     * Returns false if str has no 's' suffix: it is then a value for param_parse().
+     * bError is set if the suffix is present but the number is malformed. */
+    static bool parseSeconds(const char* str, double& secs, bool& bError)
+    {
+        const size_t len = strlen(str);
+        if (!len || str[len - 1] != 's')
+            return false;
+
+        /* strtod() also takes leading spaces, hexadecimal, inf and nan: none are wanted */
+        char* end = NULL;
+        const double v = strtod(str, &end);
+        if (isspace((unsigned char)str[0]) || strpbrk(str, "xX") || end != str + len - 1 || !std::isfinite(v) || v <= 0)
+            bError = true;
+        else
+            secs = v;
+        return true;
+    }
+
+    /* Convert keyint and min-keyint given in seconds (if > 0) to the nearest tick of the
+     * param's VUI timescale, which must be final. Returns false on error. */
+    static bool keyintSecondsToTicks(x265_param* param, double keyintSecs, double minKeyintSecs)
+    {
+        for (int k = 0; k < 2; k++)
+        {
+            const double secs = k ? minKeyintSecs : keyintSecs;
+            const char* name = k ? "min-keyint" : "keyint";
+            if (secs <= 0)
+                continue;
+            if (!param->fpsNum || !param->fpsDenom)
+            {
+                x265_log(param, X265_LOG_ERROR, "--%s in seconds requires a frame rate (--fps).\n", name);
+                return false;
+            }
+            const double ticks = secs * param->fpsNum / param->fpsDenom;
+            if (!(ticks < INT_MAX))
+            {
+                x265_log(param, X265_LOG_ERROR, "--%s %gs is too large for the %u/%u timescale.\n", name, secs, param->fpsNum, param->fpsDenom);
+                return false;
+            }
+            /* every frame lasts at least one tick: 1 tick keyint is an all-intra encode */
+            const int value = X265_MAX(1, (int)llround(ticks));
+            if (k)
+                param->keyframeMin = value;
+            else
+            {
+                param->keyframeMax = value;
+                if (value == 1)
+                    x265_log(param, X265_LOG_INFO, "--keyint %gs is one tick at %u/%u: all-intra encode.\n", secs, param->fpsNum, param->fpsDenom);
+            }
+        }
+        return true;
     }
 
     bool CLIOptions::parseZoneParam(int argc, char **argv, x265_param* globalParam, int zonefileCount)
@@ -654,6 +756,9 @@ namespace X265_NS {
         const char *tune = NULL;
         const char *profile = NULL;
         int svtEnabled = 0;
+        /* --keyint and --min-keyint given in seconds, converted once the VUI timescale is final */
+        double keyintSecs = 0, minKeyintSecs = 0;
+        bool bKeyintGiven = false;
         argCnt = argc;
 
         /* Presets are applied before all other options. */
@@ -792,6 +897,32 @@ namespace X265_NS {
                 OPT("output-depth")   /* handled above */;
                 OPT("recon-y4m-exec") reconPlayCmd = optarg;
                 OPT("svt")    /* handled above */;
+                OPT("prepulldown-fps")
+                {
+                    uint32_t num, den;
+                    x265_parse_fps(optarg, num, den, bError);
+                    /* swap num and den already: the fpsRatioNum/Denom pair holds the
+                     * ratio between the VUI timescale (--fps) to the prepulldown timescale.
+                     * i.e ratio = (fpsNum * prePdDenom) / (fpsDen * prePdNum) */
+                    this->pulldownFpsRatioNum = den;
+                    this->pulldownFpsRatioDenom = num;
+                }
+                OPT("vfr-file")
+                {
+                    delete this->timeInput; /* last occurrence wins */
+                    this->timeInput = TimeInput::open(optarg);
+                    if (!this->timeInput || this->timeInput->isFail())
+                    {
+                        x265_log_file(param, X265_LOG_ERROR, "%s vfr file not found or failed to open\n", optarg);
+                        return true;
+                    }
+                }
+                OPT("psfile")
+                {
+                    this->psfile = x265_fopen(optarg, "rb");
+                    if (!this->psfile)
+                        x265_log_file(param, X265_LOG_ERROR, "%s psfile not found or error in opening ps file\n", optarg);
+                }
                 OPT("qpfile")
                 {
                     this->qpfile = x265_fopen(optarg, "rb");
@@ -838,6 +969,15 @@ namespace X265_NS {
                         x265_log_file(param, X265_LOG_ERROR, "%s zone file not found or error in opening zone file\n", optarg);
                 }
                 OPT("no-zonefile-rc-init") this->param->bNoResetZoneConfig = true;
+                OPT2("keyint", "min-keyint")
+                {
+                    const bool bMax = !strcmp(long_options[long_options_index].name, "keyint");
+                    double& secs = bMax ? keyintSecs : minKeyintSecs;
+                    bKeyintGiven |= bMax;
+                    secs = 0; /* the last occurrence wins, in seconds or in ticks */
+                    if (!parseSeconds(optarg, secs, bError))
+                        bError |= !!api->param_parse(param, long_options[long_options_index].name, optarg);
+                }
                 OPT("fullhelp")
                 {
                     param->logLevel = X265_LOG_FULL;
@@ -914,6 +1054,40 @@ namespace X265_NS {
             return true;
         }
 
+        if (timeInput)
+        {
+            if (timeInput->isFail())
+                return true; /* reported when parsing --vfr-file */
+            if (param->interlaceMode)
+            {
+                /* the time file counts frames: per-field durations are undefined */
+                x265_log(param, X265_LOG_ERROR, "--vfr-file with interlacing not supported.\n");
+                return true;
+            }
+            if (!!psfile || this->pulldownFpsRatioNum > 0)
+            {
+                /* picStruct is ignored in VFR */
+                x265_log(param, X265_LOG_WARNING, "Picture structures are ignored with --vfr-file: disabling --psfile and/or --prepulldown-fps.\n");
+                if (psfile)
+                    fclose(psfile);
+                psfile = NULL;
+                this->pulldownFpsRatioNum = 0;
+            }
+            param->rc.bVfrFlag = 1;
+        }
+
+        if (!!psfile)
+        {
+            param->bEmitFrameFieldInfo = 1;
+            if (checkParamsWithCustomPicStruct(param, "psfile"))
+                return true;
+            if (this->pulldownFpsRatioNum > 0)
+            {
+                x265_log(param, X265_LOG_WARNING, "Cannot use --prepulldown-fps with --psfile: disabling pulldown.\n");
+                this->pulldownFpsRatioNum = 0;
+            }
+        }
+
 #ifdef SVT_HEVC
         if (svtEnabled)
         {
@@ -926,6 +1100,7 @@ namespace X265_NS {
         }
 #endif
         InputFileInfo info[MAX_VIEWS];
+        memset(info, 0, sizeof(info));
         for (int i = 0; i < param->numViews - !!param->format; i++)
         {
             info[i].filename = inputfn[i];
@@ -955,12 +1130,23 @@ namespace X265_NS {
             }
         }
 
-            //TODO:Validate info params of both the views to equal values
+        //TODO:Validate info params of both the views to equal values
         /* Unconditionally accept height/width/csp/bitDepth from file info */
-            param->sourceWidth = info[0].width;
-            param->sourceHeight = info[0].height;
-            param->internalCsp = info[0].csp;
-            param->sourceBitDepth = info[0].depth;
+        param->sourceWidth = info[0].width;
+        param->sourceHeight = info[0].height;
+        param->internalCsp = info[0].csp;
+        param->sourceBitDepth = info[0].depth;
+
+        /* warnings are logged by TimeInput::logWarnings() once the encoder is opened */
+        bool bVfrDefaultTimescale = false;
+        if (timeInput && (param->fpsDenom == 0 || param->fpsNum == 0))
+        {
+            /* can be refined if not fine grained enough
+             * this must reside before info value override: we don't want to inherit the y4m value for VFR */
+            param->fpsNum = 1000;
+            param->fpsDenom = 1;
+            bVfrDefaultTimescale = true;
+        }
 
         /* Accept fps and sar from file info if not specified by user */
         if (param->fpsDenom == 0 || param->fpsNum == 0)
@@ -968,6 +1154,23 @@ namespace X265_NS {
             param->fpsDenom = info[0].fpsDenom;
             param->fpsNum = info[0].fpsNum;
         }
+
+        /* durations are expressed in ticks of the final VUI timescale */
+        if (timeInput && !timeInput->setTimescale(param->fpsNum, param->fpsDenom, bVfrDefaultTimescale))
+        {
+            x265_log(param, X265_LOG_ERROR, "Rejected %u/%u timescale for VFR.\n", param->fpsNum, param->fpsDenom);
+            return true;
+        }
+
+        /* VFR: a keyint in ticks of an arbitrary timebase (1 ms by default) is no sane default.
+         * min-keyint stays auto: the encoder derives it from ticks per second. */
+        if (timeInput && !bKeyintGiven)
+            keyintSecs = VFR_DEFAULT_KEYINT_SECS;
+
+        /* keyint and min-keyint in seconds: to the nearest tick of the final VUI timescale */
+        if (!keyintSecondsToTicks(param, keyintSecs, minKeyintSecs))
+            return true;
+
         if (!param->vui.aspectRatioIdc && info[0].sarWidth && info[0].sarHeight)
             setParamAspectRatio(param, info[0].sarWidth, info[0].sarHeight);
         if (this->framesToBeEncoded == 0 && info[0].frameCount > (int)seek)
@@ -987,10 +1190,6 @@ namespace X265_NS {
         }
 #endif
 
-        /* Force CFR until we have support for VFR */
-        info[0].timebaseNum = param->fpsDenom;
-        info[0].timebaseDenom = param->fpsNum;
-
         if (param->bField && param->interlaceMode)
         {   // Field FPS
             param->fpsNum *= 2;
@@ -998,6 +1197,13 @@ namespace X265_NS {
             param->sourceHeight = param->sourceHeight >> 1;
             // Number of fields to encode
             param->totalFrames *= 2;
+        }
+
+        if (this->pulldownFpsRatioNum > 0)
+        {
+            param->bEmitFrameFieldInfo = 1;
+            if (prepareRatesRatioForPulldown(param))
+                return true;
         }
 
         if (api->param_apply_profile(param, profile))
@@ -1030,6 +1236,11 @@ namespace X265_NS {
         {
             if (reconFileBitDepth == 0)
                 reconFileBitDepth = param->internalBitDepth;
+            else if (reconFileBitDepth != param->internalBitDepth && reconFileBitDepth != 8)
+            {
+                x265_log(param, X265_LOG_ERROR, "unsupported output-depth and recon-depth combination\n");
+                return true;
+            }
 #if ENABLE_ALPHA || ENABLE_MULTIVIEW
             if (param->bEnableAlpha || param->numViews > 1)
             {
@@ -1047,7 +1258,7 @@ namespace X265_NS {
             for (int i = 0; i < param->numLayers; i++)
             {
                 this->recon[i] = ReconFile::open(reconfn[i], param->sourceWidth, param->sourceHeight, reconFileBitDepth,
-                    param->fpsNum, param->fpsDenom, param->internalCsp, param->sourceBitDepth);
+                    param->fpsNum, param->fpsDenom, param->internalCsp);
                 if (this->recon[i]->isFail())
                 {
                     x265_log(param, X265_LOG_WARNING, "unable to write reconstructed outputs file\n");
@@ -1102,6 +1313,163 @@ namespace X265_NS {
             }
         }
         return false;
+    }
+
+    bool CLIOptions::prepareRatesRatioForPulldown(const x265_param* globalParam)
+    {
+        /* ensure pic-struct requirements */
+        if (checkParamsWithCustomPicStruct(globalParam, "prepulldown-fps"))
+            return true;
+
+        pulldownFpsRatioNum *= (int64_t)param->fpsNum;
+        pulldownFpsRatioDenom *= (int64_t)param->fpsDenom;
+
+        /* source rate cannot exceed target rate */
+        if (pulldownFpsRatioNum < pulldownFpsRatioDenom || pulldownFpsRatioNum == 0 || pulldownFpsRatioDenom == 0)
+        {
+            x265_log(param, X265_LOG_ERROR, "Pre-pulldown rate cannot exceed bitstream rate.\n");
+            return true;
+        }
+
+        /* 1:1 ratio: just disable */
+        if (pulldownFpsRatioNum == pulldownFpsRatioDenom)
+        {
+            pulldownFpsRatioDenom = 0;
+            pulldownFpsRatioNum = 0;
+        }
+        else
+        {
+            int64_t a = pulldownFpsRatioNum, b = pulldownFpsRatioDenom;
+            while (b > 0)
+            {
+                int64_t c = b;
+                b = a % b;
+                a = c;
+            }
+            pulldownFpsRatioNum /= a;
+            pulldownFpsRatioDenom /= a;
+
+            const double rateRatio = (double)pulldownFpsRatioNum / pulldownFpsRatioDenom;
+            if (rateRatio > 3.0)
+            {
+                x265_log(param, X265_LOG_ERROR, "Target rate to pre-pulldown rate ratio shall not exceed 3, got %.5f.\n", rateRatio);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool CLIOptions::determineStructureForPulldown(x265_picture &pic_org)
+    {
+        /* relies on integer truncation */
+        int frameDuration = (int)((pulldownFpsRatioNum + pulldownCumulatedTickError + (pulldownFpsRatioDenom >> 1)) / pulldownFpsRatioDenom);
+        pulldownCumulatedTickError += (pulldownFpsRatioNum - (int64_t)frameDuration * pulldownFpsRatioDenom);
+
+        /* not achievable with pic-struct marking: give up.
+         * Never happens if the FPS ratio was sanitized prior to encoding. */
+        if (frameDuration > 3)
+            return 0;
+
+        if (frameDuration == 1)
+            pic_org.picStruct = PIC_STRUCT_PROGRESSIVE_FRAME;
+        else
+            pic_org.picStruct = PIC_STRUCT_DOUBLING + (frameDuration - 2);
+        return 1;
+    }
+
+    bool CLIOptions::checkParamsWithCustomPicStruct(const x265_param* globalParam, const char *optName)
+    {
+        if (globalParam->bEnableTemporalSubLayers)
+        {
+            x265_log(param, X265_LOG_ERROR, "Cannot use a %s with temporal sublayers.\n", optName);
+            return true;
+        }
+        if (globalParam->interlaceMode)
+        {
+            /* psfile: the encoder must check the field complementary of every frame (field) num.
+             * Only framefieldcoding is useful in interlacing: it can be written to the frame's PicTiming
+             * SEI source_scan_type to aid a decoder to select between deinterlacing or weaving fields. */
+            x265_log(param, X265_LOG_ERROR, "%s with interlacing not supported.\n", optName);
+            return true;
+        }
+        if (globalParam->pictureStructure >= 0)
+        {
+            x265_log(param, X265_LOG_ERROR, "%s incompatible with user pic-struct.\n", optName);
+            return true;
+        }
+        if (globalParam->bEnableFrameDuplication)
+        {
+            x265_log(param, X265_LOG_ERROR, "%s incompatible with --frame-dup.\n", optName);
+            return true;
+        }
+        return false;
+    }
+
+    bool CLIOptions::parsePSFile(x265_picture &pic_org, int interlaceMode)
+    {
+        /* field_seq_flag == 0 or 1
+         * progressive: 0x181: single, doubling, tripling
+         * interlaced: 0x1e06: top, bottom, and the prev/next pairings
+         * note: 0x78 (TB, BT, TBT, BTB) is currently rejected */
+        const uint32_t validPicStructMask = !interlaceMode ? 0x181 : 0x1e06;
+
+        pic_org.picStruct = PIC_STRUCT_AUTO;
+
+        char buff[384];
+        while (1)
+        {
+            uint32_t filePos = ftell(psfile);
+            if (!fgets(buff, sizeof(buff), psfile))
+                return 1;
+
+            if (!strchr(buff, '\n') && !feof(psfile))
+            {
+                int c;
+                while ((c = fgetc(psfile)) != '\0')
+                {
+                    if (c == '\n' || c == EOF)
+                        break;
+                }
+            }
+
+            int32_t num;
+            uint32_t frameFieldCoding, pictureStructure;
+
+            if (sscanf(buff, "%d %u %u", &num, &frameFieldCoding, &pictureStructure) != 3)
+                continue;
+
+            if (num > pic_org.poc)
+            {
+                /* restore as the frame is ahead */
+                fseek(psfile, filePos, SEEK_SET);
+                break;
+            }
+            if (num < pic_org.poc)
+                continue;
+            if (pictureStructure < PIC_STRUCT_COUNT)
+            {
+#define FFO_STR(interlaced) ((interlaced > 0) ? "interlaced" : "progressive")
+                /* todo: report the frame field coding in the PicTiming SEI source_scan_type.
+                 * Progressive can only be progressive encoding, but interlaced could change
+                 * from pure interlaced to segmented frames. */
+                if ((frameFieldCoding > 0) ^ (interlaceMode > 0))
+                    x265_log(NULL, X265_LOG_WARNING, "Ignored structure for pic %d: its scan type (%s) mismatch the configuration (%s).\n",
+                             num, FFO_STR(frameFieldCoding), FFO_STR(interlaceMode));
+                else if ((1 << pictureStructure) & validPicStructMask)
+                    pic_org.picStruct = pictureStructure;
+                else
+                    x265_log(NULL, X265_LOG_WARNING, "Ignored structure for pic %d: not compatible with %s.\n",
+                             num, FFO_STR(interlaceMode));
+                return 1;
+#undef FFO_STR
+            }
+            else
+            {
+                x265_log(NULL, X265_LOG_WARNING, "Ignored invalid picture structure %u for pic %d.", pictureStructure, num);
+            }
+        }
+        /* default */
+        return 1;
     }
 
     bool CLIOptions::parseQPFile(x265_picture &pic_org)

@@ -139,14 +139,14 @@ public:
 
     struct RCStatRow
     {
-        uint32_t numEncodedCUs; /* ctuAddr of last encoded CTU in row */
-        uint32_t encodedBits;   /* sum of 'totalBits' of encoded CTUs */
+        AtomicUInt32 numEncodedCUs; /* ctuAddr of last encoded CTU in row */
+        AtomicUInt32 encodedBits;   /* sum of 'totalBits' of encoded CTUs */
         uint32_t satdForVbv;    /* sum of lowres (estimated) costs for entire row */
         uint32_t intraSatdForVbv; /* sum of lowres (estimated) intra costs for entire row */
-        uint32_t rowSatd;
-        uint32_t rowIntraSatd;
-        double   rowQp;
-        double   rowQpScale;
+        AtomicUInt32 rowSatd;
+        AtomicUInt32 rowIntraSatd;
+        AtomicDouble rowQp;
+        AtomicDouble rowQpScale;
         double   sumQpRc;
         double   sumQpAq;
     };
@@ -159,12 +159,14 @@ public:
     {
         uint32_t   pirStartCol;
         uint32_t   pirEndCol;
-        int        framesSinceLastPir;
+        int        ticksSinceLastPir;
     };
 
     PeriodicIR     m_pir;
     double         m_avgQpRc;    /* avg QP as decided by rate-control */
     double         m_avgQpAq;    /* avg QP as decided by AQ in addition to rate-control */
+    double         m_zoneQpOffset;
+    double         m_zoneBaseQp;
     double         m_rateFactor; /* calculated based on the Frame QP */
     int            m_picCsp;
 

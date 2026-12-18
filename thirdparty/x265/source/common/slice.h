@@ -144,6 +144,7 @@ struct HRDInfo
     uint32_t bitRateValue;
     uint32_t cpbSizeValue;
     bool     cbrFlag;
+    bool     fixedPicRateFlag;
 
     HRDInfo()
         : bitRateScale(0)
@@ -152,6 +153,7 @@ struct HRDInfo
         , cpbRemovalDelayLength(1)
         , dpbOutputDelayLength(1)
         , cbrFlag(false)
+        , fixedPicRateFlag(true)
     {
     }
 };
@@ -281,6 +283,7 @@ struct SPS
     bool     bTemporalMVPEnabled;
     bool     bEmitVUITimingInfo;
     bool     bEmitVUIHRDInfo;
+    bool     bCpbDpbDelaysPresent;
 
     Window   conformanceWindow;
     VUI      vuiParameters;
@@ -295,7 +298,7 @@ struct SPS
 
     SPS()
     {
-        memset(this, 0, sizeof(*this));
+        memset(static_cast<void*>(this), 0, sizeof(*this));
     }
 
     ~SPS()

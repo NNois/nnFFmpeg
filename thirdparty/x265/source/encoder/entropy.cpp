@@ -841,6 +841,8 @@ void Entropy::codeVUI(const VUI& vui, int maxSubTLayers, bool bEmitVUITimingInfo
         WRITE_UVLC(vui.defaultDisplayWindow.bottomOffset, "def_disp_win_bottom_offset");
     }
 
+    /* note: if the HRD is provided per layer then RateControl::initHRD() should be modified
+     * to not fallback to H.265 default 24-bit CpbDpbDelays length with numLayers > 1. */
     if(layer)
         WRITE_FLAG(0, "vui_timing_info_present_flag");
     else
@@ -853,15 +855,14 @@ void Entropy::codeVUI(const VUI& vui, int maxSubTLayers, bool bEmitVUITimingInfo
             WRITE_CODE(vui.timingInfo.numUnitsInTick, 32, "vui_num_units_in_tick");
             WRITE_CODE(vui.timingInfo.timeScale, 32, "vui_time_scale");
             WRITE_FLAG(0, "vui_poc_proportional_to_timing_flag");
-        }
-
-        if (!bEmitVUIHRDInfo)
-            WRITE_FLAG(0, "vui_hrd_parameters_present_flag");
-        else
-        {
-            WRITE_FLAG(vui.hrdParametersPresentFlag, "vui_hrd_parameters_present_flag");
-            if (vui.hrdParametersPresentFlag)
-                codeHrdParameters(vui.hrdParameters, maxSubTLayers);
+            if (!bEmitVUIHRDInfo)
+                WRITE_FLAG(0, "vui_hrd_parameters_present_flag");
+            else
+            {
+                WRITE_FLAG(vui.hrdParametersPresentFlag, "vui_hrd_parameters_present_flag");
+                if (vui.hrdParametersPresentFlag)
+                    codeHrdParameters(vui.hrdParameters, maxSubTLayers);
+            }
         }
     }
 
@@ -924,8 +925,20 @@ void Entropy::codeHrdParameters(const HRDInfo& hrd, int maxSubTLayers)
 
     for (int i = 0; i < maxSubTLayers; i++)
     {
-        WRITE_FLAG(1, "fixed_pic_rate_general_flag");
-        WRITE_UVLC(0, "elemental_duration_in_tc_minus1");
+        /* Only the highest sub-layer is guaranteed to output one picture per
+         * ClockTick (E-76 normalises pic_struct durations by DeltaToDivisor).
+         * Lower sub-layers follow the miniGOP structure, which keyframes,
+         * lookahead decisions and the end of the stream can shorten, so no
+         * fixed picture rate is signalled for them. */
+        bool bFixedPicRate = hrd.fixedPicRateFlag && (i == maxSubTLayers - 1);
+        WRITE_FLAG(bFixedPicRate, "fixed_pic_rate_general_flag");
+        if (bFixedPicRate)
+            WRITE_UVLC(0, "elemental_duration_in_tc_minus1");
+        else
+        {
+            WRITE_FLAG(0, "fixed_pic_rate_within_cvs_flag");
+            WRITE_FLAG(0, "low_delay_hrd_flag");
+        }
         WRITE_UVLC(0, "cpb_cnt_minus1");
 
         WRITE_UVLC(hrd.bitRateValue - 1, "bit_rate_value_minus1");
@@ -1378,17 +1391,17 @@ void Entropy::encodeTransform(const CUData& cu, uint32_t absPartIdx, uint32_t cu
     }
 
     uint32_t absPartIdxC = bSmallChroma ? absPartIdx & 0xFC : absPartIdx;
+    uint32_t cbfY = cu.getCbf(absPartIdx, TEXT_LUMA, curDepth);
+    uint32_t cbfU = cu.getCbf(absPartIdxC, TEXT_CHROMA_U, curDepth);
+    uint32_t cbfV = cu.getCbf(absPartIdxC, TEXT_CHROMA_V, curDepth);
 
-    if (cu.isInter(absPartIdxC) && !curDepth && !cu.getCbf(absPartIdxC, TEXT_CHROMA_U, 0) && !cu.getCbf(absPartIdxC, TEXT_CHROMA_V, 0))
+    if (cu.isInter(absPartIdxC) && !curDepth && !cbfU && !cbfV)
     {
         X265_CHECK(cu.getCbf(absPartIdxC, TEXT_LUMA, 0), "CBF should have been set\n");
     }
     else
-        codeQtCbfLuma(cu.getCbf(absPartIdx, TEXT_LUMA, curDepth), curDepth);
+        codeQtCbfLuma(cbfY, curDepth);
 
-    uint32_t cbfY = cu.getCbf(absPartIdx, TEXT_LUMA, curDepth);
-    uint32_t cbfU = cu.getCbf(absPartIdxC, TEXT_CHROMA_U, curDepth);
-    uint32_t cbfV = cu.getCbf(absPartIdxC, TEXT_CHROMA_V, curDepth);
     if (!(cbfY || cbfU || cbfV))
         return;
 
@@ -1602,9 +1615,10 @@ void Entropy::codeCoeff(const CUData& cu, uint32_t absPartIdx, bool& bCodeDQP, c
 {
     if (!cu.isIntra(absPartIdx))
     {
+        bool rootCbf = cu.getQtRootCbf(absPartIdx);
         if (!(cu.m_mergeFlag[absPartIdx] && cu.m_partSize[absPartIdx] == SIZE_2Nx2N))
-            codeQtRootCbf(cu.getQtRootCbf(absPartIdx));
-        if (!cu.getQtRootCbf(absPartIdx))
+            codeQtRootCbf(rootCbf);
+        if (!rootCbf)
             return;
     }
 
@@ -2104,8 +2118,14 @@ void Entropy::codeRefFrmIdx(const CUData& cu, uint32_t absPartIdx, int list)
 void Entropy::codeMvd(const CUData& cu, uint32_t absPartIdx, int list)
 {
     const MV& mvd = cu.m_mvd[list][absPartIdx];
-    const int hor = mvd.x;
-    const int ver = mvd.y;
+
+    /* Cast to ensure the mvdLX is in the range of [-2^15, 2^15-1] as specified in
+    H.265 7.4.9.9 Motion vector difference semantics.
+    This casting will cause overflow and underflow, should the mvd exceeds the int16_t range.
+    But because of the decoding process Equation 8-94 to 8-97, and the MV itself having the range of [-2^15, 2^15-1],
+    the decoded MV will still be correct, and mvdLX will be in the legal range. */
+    const int16_t hor = static_cast<int16_t>(mvd.x);
+    const int16_t ver = static_cast<int16_t>(mvd.y);
 
     encodeBin(hor != 0 ? 1 : 0, m_contextState[OFF_MV_RES_CTX]);
     encodeBin(ver != 0 ? 1 : 0, m_contextState[OFF_MV_RES_CTX]);

@@ -604,14 +604,14 @@ void SAO::generateLumaOffsets(SaoCtuParam* ctuParam, int idxY, int idxX)
                 memset(m_offsetBo[0], 0, sizeof(m_offsetBo[0]));
 
                 for (int i = 0; i < SAO_NUM_OFFSET; i++)
-                    m_offsetBo[0][((ctuParam[addr].bandPos + i) & (MAX_NUM_SAO_CLASS - 1))] = (int8_t)(ctuParam[addr].offset[i] << SAO_BIT_INC);
+                    m_offsetBo[0][((ctuParam[addr].bandPos + i) & (MAX_NUM_SAO_CLASS - 1))] = (int8_t)(((uint8_t)ctuParam[addr].offset[i]) << SAO_BIT_INC);
             }
             else // if (typeIdx == SAO_EO_0 || typeIdx == SAO_EO_1 || typeIdx == SAO_EO_2 || typeIdx == SAO_EO_3)
             {
                 int offset[NUM_EDGETYPE];
                 offset[0] = 0;
                 for (int i = 0; i < SAO_NUM_OFFSET; i++)
-                    offset[i + 1] = ctuParam[addr].offset[i] << SAO_BIT_INC;
+                    offset[i + 1] = (int)(((uint8_t)ctuParam[addr].offset[i]) << SAO_BIT_INC);
 
                 for (int edgeType = 0; edgeType < NUM_EDGETYPE; edgeType++)
                     m_offsetEo[0][edgeType] = (int8_t)offset[s_eoTable[edgeType]];
@@ -679,14 +679,14 @@ void SAO::generateChromaOffsets(SaoCtuParam* ctuParam[3], int idxY, int idxX)
                 memset(m_offsetBo[1], 0, sizeof(m_offsetBo[0]));
 
                 for (int i = 0; i < SAO_NUM_OFFSET; i++)
-                    m_offsetBo[1][((ctuParam[1][addr].bandPos + i) & (MAX_NUM_SAO_CLASS - 1))] = (int8_t)(ctuParam[1][addr].offset[i] << SAO_BIT_INC);
+                    m_offsetBo[1][((ctuParam[1][addr].bandPos + i) & (MAX_NUM_SAO_CLASS - 1))] = (int8_t)(((uint8_t)ctuParam[1][addr].offset[i]) << SAO_BIT_INC);
             }
             else // if (typeIdx == SAO_EO_0 || typeIdx == SAO_EO_1 || typeIdx == SAO_EO_2 || typeIdx == SAO_EO_3)
             {
                 int offset[NUM_EDGETYPE];
                 offset[0] = 0;
                 for (int i = 0; i < SAO_NUM_OFFSET; i++)
-                    offset[i + 1] = ctuParam[1][addr].offset[i] << SAO_BIT_INC;
+                    offset[i + 1] = (int)(((uint8_t)ctuParam[1][addr].offset[i]) << SAO_BIT_INC);
 
                 for (int edgeType = 0; edgeType < NUM_EDGETYPE; edgeType++)
                     m_offsetEo[1][edgeType] = (int8_t)offset[s_eoTable[edgeType]];
@@ -705,20 +705,20 @@ void SAO::generateChromaOffsets(SaoCtuParam* ctuParam[3], int idxY, int idxX)
                 memset(m_offsetBo[2], 0, sizeof(m_offsetBo[0]));
 
                 for (int i = 0; i < SAO_NUM_OFFSET; i++)
-                    m_offsetBo[2][((ctuParam[2][addr].bandPos + i) & (MAX_NUM_SAO_CLASS - 1))] = (int8_t)(ctuParam[2][addr].offset[i] << SAO_BIT_INC);
+                    m_offsetBo[2][((ctuParam[2][addr].bandPos + i) & (MAX_NUM_SAO_CLASS - 1))] = (int8_t)(((uint8_t)ctuParam[2][addr].offset[i]) << SAO_BIT_INC);
             }
             else // if (typeIdx == SAO_EO_0 || typeIdx == SAO_EO_1 || typeIdx == SAO_EO_2 || typeIdx == SAO_EO_3)
             {
                 int offset[NUM_EDGETYPE];
                 offset[0] = 0;
                 for (int i = 0; i < SAO_NUM_OFFSET; i++)
-                    offset[i + 1] = ctuParam[2][addr].offset[i] << SAO_BIT_INC;
+                    offset[i + 1] = (int)(((uint8_t)ctuParam[2][addr].offset[i]) << SAO_BIT_INC);
 
                 for (int edgeType = 0; edgeType < NUM_EDGETYPE; edgeType++)
                     m_offsetEo[2][edgeType] = (int8_t)offset[s_eoTable[edgeType]];
             }
         }
-        applyPixelOffsets(addr, typeIdxCb, 2);
+        applyPixelOffsets(addr, typeIdxCr, 2);
     }
 
     std::swap(m_tmpL1[1], m_tmpL2[1]);
@@ -1062,7 +1062,15 @@ void SAO::calcSaoStatsCu_BeforeDblk(Frame* frame, int idxX, int idxY)
 
             for (y = firstY; y < endY; y++)
             {
-                for (x = (y < startY - 1 ? startX : 0); x < ctuWidth; x++)
+                x = (y < startY - 1 ? startX : 0);
+
+                // NOTE: upBuff1[x < startX] is not maintained by the loop below, so it is
+                // uninitialized on the row where x first drops below startX, and stale after
+                // that. Recompute it here; this matches what the loop would have written.
+                for (int i = x; i < startX; i++)
+                    upBuff1[i] = x265_signOf(rec[i] - rec[i - stride]);
+
+                for (; x < ctuWidth; x++)
                 {
                     int signDown = x265_signOf(rec[x] - rec[x + stride]);
                     int edgeType = signDown + upBuff1[x] + 2;
@@ -1111,6 +1119,13 @@ void SAO::calcSaoStatsCu_BeforeDblk(Frame* frame, int idxX, int idxY)
             for (y = firstY; y < endY; y++)
             {
                 x = (y < startY - 1 ? startX : firstX);
+
+                // NOTE: upBuff1[x < startX] is not maintained by the loop below, and the swap
+                // means it may come from _upBufft, which the fill above never touched.
+                // Recompute it here; this matches what the loop would have written.
+                for (int i = x; i < startX; i++)
+                    upBuff1[i] = x265_signOf(rec[i] - rec[i - stride - 1]);
+
                 upBufft[x] = x265_signOf(rec[x + stride] - rec[x - 1]);
                 for (; x < endX; x++)
                 {
@@ -1162,7 +1177,15 @@ void SAO::calcSaoStatsCu_BeforeDblk(Frame* frame, int idxX, int idxY)
 
             for (y = firstY; y < endY; y++)
             {
-                for (x = (y < startY - 1 ? startX : firstX); x < endX; x++)
+                x = (y < startY - 1 ? startX : firstX);
+
+                // NOTE: upBuff1[x < startX - 1] is not maintained by the loop below, so it is
+                // uninitialized on the row where x first drops below startX, and stale after
+                // that. Recompute it here; this matches what the loop would have written.
+                for (int i = x; i < startX; i++)
+                    upBuff1[i] = x265_signOf(rec[i] - rec[i - stride + 1]);
+
+                for (; x < endX; x++)
                 {
                     int signDown = x265_signOf(rec[x] - rec[x + stride - 1]);
                     int edgeType = signDown + upBuff1[x] + 2;
@@ -1319,7 +1342,7 @@ void SAO::rdoSaoUnitCu(SAOParam* saoParam, int rowBaseAddr, int idxX, int addr)
                         estDist += estSaoDist(m_count[plane][typeIdx][classIdx + bandPos], mergeOffset, m_offsetOrg[plane][typeIdx][classIdx + bandPos]);
                     }
                 }
-                mergeDist += (estDist << 8) / lambda[!!plane];
+                mergeDist += (int64_t)((uint64_t)estDist << 8) / lambda[!!plane];
             }
 
             m_entropyCoder.load(m_rdContexts.cur);
@@ -1451,7 +1474,7 @@ void SAO::estIterOffset(int typeIdx, int64_t lambda, int32_t count, int32_t offs
             rate--;
 
         // Do the dequntization before distorion calculation
-        int64_t dist = estSaoDist(count, offset << SAO_BIT_INC, offsetOrg);
+        int64_t dist = estSaoDist(count, (int)(((uint32_t)offset) << SAO_BIT_INC), offsetOrg);
         int64_t cost  = calcSaoRdoCost(dist, rate, lambda);
         if (cost < bestCost)
         {
@@ -1583,7 +1606,7 @@ void SAO::saoLumaComponentParamDist(SAOParam* saoParam, int32_t addr, int64_t& r
             lclCtuParam->offset[classIdx] = m_offset[0][SAO_BO][classIdx + bestClassBO];
     }
 
-    rateDist = (bestDist << 8) / lambda[0];
+    rateDist = (int64_t)((uint64_t)bestDist << 8) / lambda[0];
     m_entropyCoder.load(m_rdContexts.temp);
     m_entropyCoder.codeSaoOffset(*lclCtuParam, 0);
     m_entropyCoder.store(m_rdContexts.temp);
@@ -1728,7 +1751,7 @@ void SAO::saoChromaComponentParamDist(SAOParam* saoParam, int32_t addr, int64_t&
         }
     }
 
-    rateDist += (bestDist << 8) / lambda[1];
+    rateDist += (int64_t)((uint64_t)bestDist << 8) / lambda[1];
     m_entropyCoder.load(m_rdContexts.temp);
 
     if (saoParam->bSaoFlag[1])

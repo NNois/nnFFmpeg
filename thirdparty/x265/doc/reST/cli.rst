@@ -306,10 +306,10 @@ Performance Options
 	64-bit machines, or 16 for 32-bit machines. If the total number of threads
 	in the system doesn't obey this constraint, we may spawn fewer threads
 	than cores which has been empirically shown to be better for performance. 
-	However, when :option:`--threaded-me` is enabled, this behavior is 
-	overridden and a single thread pool larger than 64 threads may be
-	created. ThreadedME is a singleton job provider, and multiple frame
-	encoders may push work to it concurrently.
+	When :option:`--threaded-me` is enabled, small final pools are retained
+	so its calculated thread allocation is not truncated. ThreadedME remains
+	a singleton scheduler, but uses proxy job providers when its workers span
+	multiple physical pools. No physical pool exceeds the bitmap thread limit.
 
 	If the five pool features: :option:`--wpp`, :option:`--pmode(deprecated)`,
 	:option:`--pme(deprecated)`, :option:`--lookahead-slices` and :option:`--threaded-me`
@@ -320,14 +320,13 @@ Performance Options
 
 	When :option:`--threaded-me` is enabled, x265 estimates the number of
 	threads to assign to ThreadedME based on motion estimation workload and
-	spawns a dedicated threadpool (threadpool 0) for it. This pool may span
-	multiple NUMA nodes when the ThreadedME allocation target requires it. The remaining
-	threads are then used to create the other pools, which are assigned to
-	frame encoders and lookahead.
+	assigns one or more leading physical thread pools to it. These pools may
+	span multiple NUMA nodes when the ThreadedME allocation target requires
+	it. The remaining pools are assigned to frame encoders and lookahead.
 
-	Frame encoders are distributed between the available thread pools,
-	and the encoder will never generate more thread pools than
-	:option:`--frame-threads`.  The pools are used for WPP and for
+	Frame encoders are distributed between the available frame pools,
+	and the encoder will never generate more frame pools than
+	:option:`--frame-threads`. The pools are used for WPP and for
 	distributed analysis and motion search.
 
 	On Windows, the native APIs offer sufficient functionality to
@@ -422,6 +421,52 @@ Performance Options
 		approximately 1.5 GHz). On high-frequency systems or machines with
 		fewer cores, the overhead of the additional motion estimation work
 		may outweigh the parallelism gains.
+
+.. option:: --ml-ctu-pred, --no-ml-ctu-pred
+
+	Predict CTU partitions with a convolutional neural network and use the
+	predictions to prune the intra partition search. For each 64x64 block of
+	the source luma, the network outputs split probabilities for the
+	64x64, 32x32 and 16x16 levels. A confident split skips the unsplit
+	candidate, a confident no-split skips the split candidate, and anything
+	in between is left to the regular RD search.
+
+	Inference runs on a dedicated thread pool, one worker per frame thread,
+	and results are published per CTU row so wavefront encoding can start
+	before the whole frame is predicted.
+
+	Predictions are made and used on I-frames only; P- and B-frames are
+	analyzed as usual and cost nothing extra. The speedup therefore scales
+	with the share of I-frames, and is largest for all-intra encodes
+	(:option:`--keyint` 1).
+
+	Requirements and limitations:
+
+	- x265 built with ``-DENABLE_MLCTUPRED=ON`` and ``ONNXRUNTIME_DIR``
+	  pointing at an ONNX Runtime package.
+	- :option:`--ctu` 64 or 32. With 32, only the 32x32 split decision is
+	  predicted.
+	- Not supported with multi-layer encodes.
+
+	Default disabled. **Experimental Feature**
+
+.. option:: --ml-model-dir <dir>
+
+	Directory containing the :option:`--ml-ctu-pred` models
+	(``x265_ctu_pred_qp*.onnx``). If a directory is given, by this option or
+	the ``X265_ML_MODEL_DIR`` environment variable, only that directory is
+	used. Otherwise the first of these holding all models is used:
+
+	- ``models`` next to the x265 executable or library
+	- the install directory, relative to the executable or library, so a
+	  relocated install still works
+	- the install directory, ``<prefix>/share/x265/models`` by default (CMake
+	  option ``ML_MODEL_INSTALL_DIR``)
+
+	Paths are UTF-8. On Windows, ``/`` and ``\`` are both accepted as
+	separators.
+
+	Default: auto
 
 .. option:: --preset, -p <integer|string>
 
@@ -543,7 +588,8 @@ frame counts) are only applicable to the CLI application.
 
 .. option:: --fps <integer|float|numerator/denominator>
 
-	YUV only: Source frame rate
+	YUV only: Display frame rate. The reciprocal of the value defines
+	the duration of a clock tick in seconds.
 
 	**Range of values:** positive int or float, or num/denom
 
@@ -558,6 +604,27 @@ frame counts) are only applicable to the CLI application.
 	must be field dimensions and the FPS must be in units of fields per
 	second. The decoder must re-combine the fields in their correct
 	orientation for display.
+
+	If the source pictures are interlaced frames, with both fields woven
+	into each picture (the usual layout of interlaced YUV and Y4M files),
+	also use :option:`--field`. In that case the source dimensions and FPS
+	are those of the frames, not the fields.
+
+	The stream is signalled as a field sequence: field_seq_flag is set in
+	the VUI, the profile_tier_level marks the source as interlaced, and
+	every picture carries a picture timing SEI with source_scan_type 0
+	(interlaced) and a pic_struct that gives the parity of the field and
+	the frame it belongs to (H.265 Table D.2): 11 for the top and 10 for
+	the bottom field of a top-field-first frame, 12 for the bottom and 9
+	for the top field of a bottom-field-first frame. With :option:`--field`
+	the frame is the input frame; with field input, pictures 2n and 2n+1
+	are taken as the two fields of one frame. Field input must therefore
+	hold whole frames, an even number of fields starting with a first
+	field, also after :option:`--seek` and :option:`--frames`. Otherwise
+	fields of different frames are signalled as pairs, or the last field
+	as paired with a next field that is not in the stream. This describes
+	interlaced content, not a progressive frame carried as two fields
+	(PsF), which would need source_scan_type 1.
 
 .. option:: --frame-dup, --no-frame-dup
 
@@ -623,7 +690,21 @@ frame counts) are only applicable to the CLI application.
 
 .. option:: --field, --no-field
 
-	Enable or disable field coding. Default disabled.
+	Treat each input picture as an interlaced frame and split it into its
+	two fields before encoding. Requires :option:`--interlace`, which sets
+	the field order: the first field is the top field for tff and the
+	bottom field for bff. The source dimensions and FPS are those of the
+	frames; the encoder codes twice as many pictures at half the height.
+
+	Without :option:`--field`, the input must already be fields, as
+	described for :option:`--interlace`.
+
+	The split into fields is done by the x265 CLI. Applications using the
+	library must pass fields and set ``fieldNum`` in each
+	:c:type:`x265_picture` (1 for the first field, 2 for the second).
+	If ``fieldNum`` is left at 0, the even POC is taken as the first field,
+	as for field input.
+	Default disabled.
 	
 Profile, Level, Tier
 ====================
@@ -732,9 +813,12 @@ Profile, Level, Tier
 .. option:: --uhd-bd
 
     Enable Ultra HD Blu-ray format support. If specified with incompatible
-    encoding options, the encoder will attempt to modify/set the right 
+    encoding options, the encoder will attempt to modify/set the right
     encode specifications. If the encoder is unable to do so, this option
     will be turned OFF. Highly experimental.
+
+    Open GOP is enabled by default. Use :option:`--no-open-gop` to preserve older
+    x265 :option:`--uhd-bd` behaviour.
 
     Default: disabled
 
@@ -934,6 +1018,12 @@ the prediction quad-tree.
 	enabled 10 modes in total are checked. When disabled all 33 angular
 	modes are checked.  Only applicable for :option:`--rd` levels 4 and
 	below (medium preset and faster).
+
+.. option:: --intra-64x64, --no-intra-64x64
+
+	Enable evaluation of 64x64 intra CUs in addition to the 32x32 and
+	smaller intra CU sizes. Improves intra compression on large flat
+	regions at the cost of extra analysis. Default disabled
 
 .. option:: --b-intra, --no-b-intra
 
@@ -1358,15 +1448,34 @@ Temporal / motion search options
 
 	Motion-compensated spatio-temporal filtering (MCSTF) improves the compression
 	efficiency of videos that contain a high level of noise. It introduces a
-	temporal filter before encoding and this filter is applied only to the I- and P-frames.
+	temporal filter before encoding, and this filter is applied unconditionally
+	to every I- and P-frame regardless of how noisy the source content actually is.
 	It utilizes previously generated motion vectors across different video content
 	resolutions to find the best temporal correspondence for low-pass filtering. Here,
 	motion estimation is applied between the central picture and each future or past
 	picture, thereby generating multiple motion-compensated predictions, which are then
 	combined by using adaptive filtering to produce a final noise-reduced picture.
+	To filter frames selectively based on their estimated noise level instead, use
+	:option:`--selective-mcstf`.
 	Default: disabled
 
-	Note : MCSTF should be enabled only with frame threads 1
+.. option:: --mcstf-ref-range
+
+	Number of reference frames to consider on each side (past and future) of the
+	current frame during Motion-compensated spatio-temporal filtering. A higher value
+	includes more temporal neighbors for filtering, which can improve noise reduction
+	at the cost of increased memory usage and processing time. The valid range is 1 to 4.
+	Default: 2
+
+.. option:: --selective-mcstf, --no-selective-mcstf
+
+	Gate MCSTF with a per-GOP noise estimate: skip the filter for GOPs whose
+	starting I/IDR frame (or scenecut) is estimated as clean (low noise), and
+	apply it only where it helps. This option should be coupled with
+	:option:`--mcstf`; if :option:`--mcstf` is not enabled, selective-mcstf
+	is disabled. When :option:`--csv-log-level` is 2 or higher,
+	adds a Frame Noise and IsMCSTFEnabled column to the per-frame CSV log.
+	Default: disabled
 
 Spatial/intra options
 =====================
@@ -1477,18 +1586,25 @@ Slice decision options
 
 	Enable open GOP, allow I-slices to be non-IDR. Default enabled
 
-.. option:: --keyint, -I <integer>
+.. option:: --keyint, -I <integer|float>(s)
 
-	Max intra period in frames. A special case of infinite-gop (single
+	Max intra period in clock ticks. A special case of infinite-gop (single
 	keyframe at the beginning of the stream) can be triggered with
 	argument -1. Use 1 to force all-intra. When intra-refresh is enabled
 	it specifies the interval between which refresh sweeps happen. Default 250
 
-.. option:: --min-keyint, -i <integer>
+	A frame is a single clock tick in constant frame rate streams. With
+	:option:`--pic-struct`, :option:`--psfile` or :option:`--frame-dup`, a frame can last up to 3 clock ticks.
 
-	Minimum GOP size. Scenecuts beyond this interval are coded as IDR and start
-	a new keyframe, while scenecuts closer together are coded as I or P. For
-	fixed keyframe interval, set value to be equal to keyint.
+	The value is inferred to be seconds if it has a 's' suffix, e.g. 10s, 1.5s
+
+.. option:: --min-keyint, -i <integer|float>(s)
+
+	Minimum GOP size, in clock ticks. Scenecuts beyond this interval are coded
+	as new keyframes, while scenecuts closer together are coded as I or P. For
+	fixed keyframe interval, set value to be equal to :option:`--keyint`.
+
+	Akin to keyint, it can also be specified in seconds with a 's' suffix.
 
 	**Range of values:** >=0 (0: auto)
 
@@ -1533,11 +1649,13 @@ Slice decision options
 
 .. option:: --intra-refresh
 
-	Enables Periodic Intra Refresh(PIR) instead of keyframe insertion.
-	PIR can replace keyframes by inserting a column of intra blocks in 
+	Enables Periodic Intra Refresh (PIR) instead of keyframe insertion.
+	PIR can replace keyframes by inserting a column of intra blocks in
 	non-keyframes, that move across the video from one side to the other
-	and thereby refresh the image but over a period of multiple 
+	and thereby refresh the image but over a period of multiple
 	frames instead of a single keyframe.
+
+	The size of a frame's intra column depends on its duration in ticks.
 
 .. option:: --rc-lookahead <integer>
 
@@ -1624,9 +1742,33 @@ Slice decision options
 	more likely x265 is to use B frames. Can be any value between -90
 	and 100 and is clipped to that range. Default 0
 
-.. option:: --b-pyramid, --no-b-pyramid
+.. option:: --b-pyramid <integer>
 
-	Use B-frames as references, when possible. Default enabled
+	Use B-frames as references, when possible. Default 1
+
+	0. No B frame is used as a reference
+	1. The middle B frame of each mini-GOP of more than 2 B frames is a
+	   reference for the other B frames of the mini-GOP
+	2. Hierarchical B-pyramid: the middle B frame of a mini-GOP is a B-ref
+	   from the two anchors, and each half is split the same way while it
+	   has more than two B frames, so the B frames are predicted from nearer
+	   references. With :option:`--temporal-layers` greater than 2 the
+	   mini-GOP is defined by the temporal sub-layers, as with 1
+
+	**Values:** 0, 1, 2. Earlier versions took no value: use 1 for
+	:option:`--b-pyramid` and 0 for the removed ``--no-b-pyramid``.
+
+	With 2 the QP of a B frame comes from its layer in the pyramid instead of
+	from whether it is a reference: see :option:`--b-pyramid-qp-scale`.
+
+.. option:: --b-pyramid-qp-scale <float>
+
+	Scale the QP offsets of the B-pyramid layers over their anchors. A B frame
+	at layer L sits scale * min(2, 0.5 * L) * 6 * log2(:option:`--pbratio`) QP
+	above its anchors, so at scale 1 layer 1 matches a B-ref of
+	:option:`--b-pyramid` 1 and layer 2 a non-reference B frame. 0 codes all
+	B frames at the anchor QP; values below 1 flatten the pyramid, above 1
+	steepen it. Only used with :option:`--b-pyramid` 2. Range 0 to 2. Default 1.0
 
 .. option:: --force-flush <integer>
 
@@ -1904,18 +2046,19 @@ Quality, rate control and rate distortion options
 
 .. option:: --strict-cbr, --no-strict-cbr
 
-	Enables stricter conditions to control bitrate deviance from the 
-	target bitrate in ABR mode. Bit rate adherence is prioritised
-	over quality. Rate tolerance is reduced to 50%. Default disabled.
-	
-	This option is for use-cases which require the final average bitrate 
-	to be within very strict limits of the target; preventing overshoots, 
-	while keeping the bit rate within 5% of the target setting, 
-	especially in short segment encodes. Typically, the encoder stays 
-	conservative, waiting until there is enough feedback in terms of 
-	encoded frames to control QP. strict-cbr allows the encoder to be 
-	more aggressive in hitting the target bitrate even for short segment 
-	videos.
+	Enables strict constant bitrate mode. If enabled, the bitstream signals
+	constant bitrate to a decoder. Attaining the target rate is prioritised
+	over quality, and bitstream filler units may be inserted whenever needed.
+
+	For use-cases which require the final average bitrate to be within strict
+	limits of the rate, generally within 5% of the target rate. Typically, the
+	encoder stays conservative, waiting until there is enough feedback in terms
+	of encoded frames to control QP. strict-cbr allows the encoder to be more
+	aggressive in hitting the target bitrate even for short segment videos.
+
+	Requires VBV configuration. Default disabled.
+	Without this flag, if :option:`--bitrate` is greater or equal to :option:`--vbv-maxrate`
+	then x265 tries to approach a CBR output in VBR mode.
 
 .. option:: --cbqpoffs <integer>
 
@@ -1944,6 +2087,11 @@ Quality, rate control and rate distortion options
 	QP ratio factor between P and B slices. This ratio is used in all of
 	the rate control modes. Some :option:`--tune` options may change the
 	default value. It is not typically manually specified. Default 1.3
+
+	With :option:`--b-pyramid` 2 the B frames get a QP offset per pyramid layer
+	derived from this ratio: 6 * log2(pbratio) / 2 for each layer, up to twice
+	the offset of a non-reference B frame, scaled by
+	:option:`--b-pyramid-qp-scale`.
 
 .. option:: --qcomp <float>
 
@@ -1992,6 +2140,8 @@ Quality, rate control and rate distortion options
 
 	<start frame>,<end frame>,<option> where <option> is either q=<integer>
 	(force QP) or b=<float> (bitrate multiplier).
+	Frame number is in input order, starting from 0, both the start and end
+	numbers are inclusive.
 
 	If zones overlap, whichever comes later in the list takes precedence.
 	Default none
@@ -2509,6 +2659,16 @@ VUI fields must be manually specified.
 	Parse the input file specified and inserts SEI messages into the bitstream. 
 	Currently, we support only PREFIX SEI messages. This is an "application-only" feature.
 
+.. option:: --sei-udu-raw, --no-sei-udu-raw
+
+	Write user data unregistered SEI payloads (payload type 5, from
+	x265_picture.userSEI or :option:`--nalu-file`) verbatim. The first 16
+	bytes of each payload must be the caller's uuid_iso_iec_11578, followed
+	by the user data; payloads smaller than 16 bytes are skipped with an
+	error. When disabled, x265 writes its own UUID
+	(2CA2DE09-B517-47DB-BB55-A4FE7FC2FC4E) in front of each payload, so the
+	whole payload becomes user_data_payload_byte. Default disabled.
+
 .. option:: --atc-sei <integer>
 
 	Emit the alternative transfer characteristics SEI message where the integer
@@ -2519,14 +2679,71 @@ VUI fields must be manually specified.
 
 	Set the picture structure and emits it in the picture timing SEI message.
 	Values in the range 0..12. See D.3.3 of the HEVC spec. for a detailed explanation.
-	Required for HLG (Hybrid Log Gamma) signaling. Not signaled by default.
+
+	Ignored with :option:`--frame-dup`, :option:`--psfile`, :option:`--prepulldown-fps`
+	or :option:`--interlace` which sets pic_struct from the field order.
+
+.. option:: --prepulldown-fps <integer|float|numerator/denominator>
+
+    Specify the input content frame rate. If it is lower than the output
+    rate (:option:`--fps`), x265 performs adaptive soft pulldown to reach
+    the target rate. Default disabled.
+
+    The ratio between the two rates shall not exceed 3. It can be
+    fractional or a real number. Fractions are preferred to avoid drift
+    from rounding errors.
+
+    Cannot be used concurrently with :option:`--frame-dup`, :option:`--psfile`,
+    :option:`--pic-struct`, :option:`--interlace` or :option:`--temporal-layers`.
+
+    **CLI ONLY**
+
+.. option:: --psfile <filename>
+
+	Specify a text file which contains the picture structure for some or all frames.
+	Allows for dynamic pulldown (VFR in CFR containers). The format of each line is
+
+	framenumber framefieldcoding picstruct
+
+	Framefieldcoding shall be 0, 1, 2 (progressive, bottom-first or top-first, resp.),
+	It shall not change for an encoded sequence and match the encoder configuration.
+
+	Picstruct is the structure to specify in the framenumber's Picture Timing SEI.
+	It shall be compatible with the encoder configuration for the given sequence.
+	Unspecified framenumbers get a default structure (single frame or field).
+
+    Cannot be used concurrently with :option:`--frame-dup`, :option:`--pic-struct`,
+    :option:`--interlace`, :option:`--temporal-layers` or :option:`--prepulldown-fps`.
+
+.. option:: --vfr-file <filename>
+
+    Specify a text file with timing information for each frame. Enables VFR encoding.
+
+    The default bitstream timebase is 1 millisecond (1000 fps). Different values
+    can be set via :option:`--fps`, which sets the time unit.
+
+    Two file formats are supported: timestamp v2, or timescale v1:
+    - A timestamp v2 file specifies the presentation timestamp (PTS) of every frame.
+      Its header shall be `# timestamp format v2`. There shall be a line for every
+      frame specifying its PTS in milliseconds, as an integer or a float.
+      The PTS delta across frames shall be equal or larger than the bitstream timebase.
+
+    - A timescale v1 file lists sections and their respective frame rate.
+      Its header shall be `# timescale format v1`. Each line shall specify 2 values:
+      framenum (integer) framerate (integer|fraction). Floats are not supported.
+      A framerate is in force from framenum until overriden by a subsequent entry.
+      A section's frame rate cannot exceed 300 fps.
+
+    The keyframe interval (:option:`--keyint`, :option:`--min-keyint`) is defined on the
+    bitstream timebase. E.g. for 2-second GOPs with a timebase of 1 ms, :option:`--keyint`
+    shall be either 2000 (ticks) or 2s (seconds, with a 's' suffix).
 
 .. option:: --video-signal-type-preset <string>
 
 	Specify combinations of color primaries, transfer characteristics, color matrix,
 	range of luma and chroma signals, and chroma sample location.
 	String format: <system-id>[:<color-volume>]
-	
+
 	This has higher precedence than individual VUI parameters. If any individual VUI option
 	is specified together with this, which changes the values set corresponding to the system-id
 	or color-volume, it will be discarded.
@@ -2640,7 +2857,8 @@ Bitstream options
 	Picture Timing SEI messages providing timing information to the
 	decoder. Default disabled
 
-    	
+	A VBV configuration is required with HRD.
+
 .. option:: --hrd-concat, --no-hrd-concat
 
     Set concatenation flag for the first keyframe in the HRD buffering period SEI. This
@@ -2717,8 +2935,9 @@ Bitstream options
 
 .. option:: --vui-hrd-info, --no-vui-hrd-info
 
-	Emit VUI HRD info in  bitstream. Default enabled when
-	:option:`--hrd` is enabled.
+	Emit VUI HRD info in  bitstream. Default enabled when :option:`--hrd` is enabled.
+	If forcefully disabled, Buffering Period and Pic Timing SEIs use
+	the default field coding lengths specified in the H.265 specification.
 
 .. option:: --opt-qp-pps, --no-opt-qp-pps
 
@@ -2749,6 +2968,36 @@ Bitstream options
 
 	Emit SEI messages in a single NAL unit instead of multiple NALs. Default disabled.
 	When HRD SEI is enabled the HM decoder will throw a warning.
+
+.. option:: --frame-packing <integer>
+
+	Emit the frame packing arrangement SEI message (H.265 D.2.16, D.3.16) that
+	tells the decoder how the two views of a stereoscopic video are packed into
+	the coded pictures. Frame 0 is always the left view. The values are those
+	that H.265 defines (Table D.8), any other value is an error:
+
+	3. Side by side: the left view is on the left, the right view on the right.
+	4. Top and bottom: the left view is on top, the right view on the bottom.
+	5. Temporal interleaving: alternate frames in output order are the left
+	   and right views.
+
+	Types 3 and 4 write the message with each IRAP picture, and with
+	:option:`--intra-refresh` also with the first picture of each refresh cycle,
+	as x264 does. It persists until the next one or the end of the coded video
+	sequence. Type 5 writes it with every picture, because
+	current_frame_is_frame0_flag alternates with the frame. The first encoded
+	picture is the left view, so an odd :option:`--seek` swaps the views.
+	With :option:`--interlace` both fields of a frame belong to the same view,
+	whether the input pictures are already fields or :option:`--field` splits
+	each input frame into fields. With :option:`--frame-dup` the view follows
+	the input picture, so a dropped duplicate does not swap the views of the
+	pictures after it.
+
+	The message is written on the base layer only, so with :option:`--alpha` the
+	alpha layer does not carry it. It cannot be combined with
+	:option:`--num-views` greater than 1: each layer is then a full view and the
+	message would describe it as packed, so x265 gives an error.
+	The source must already be packed this way, x265 only signals it. Default disabled.
 
 .. option:: --film-grain <filename>
 
@@ -3008,5 +3257,30 @@ Screen Content Coding (SCC) Options
 		Mode 2- Does a full and exhaustive search
 
 **CLI_ONLY**
+
+Foveated Encoding Options
+=========================
+
+	Foveated encoding is a smart video compression technique that saves network bandwidth by matching how human eyes see detail.
+	It delivers high image quality right where you look and lower quality in your side vision. It speeds up video streaming and
+	decoding for virtual reality and cloud gaming.
+
+.. option:: --fovea-gaze <x,y>
+
+	Static gaze fixation in pixels (e.g. 960,540). Negative values mean
+	frame center. Default -1,-1 (center).
+
+.. option:: --fovea-delta <float>
+
+	Max QP offset at periphery (0=disabled, range 5..40). Default 0.
+
+.. option:: --fovea-sigma <float>
+
+	Gaussian sigma in pixels (0=auto, 95px = 2.5 deg @ 60cm/24in). Default 0.
+
+.. option:: --fovea-gaze-file <path>
+
+	Per-frame gaze file (format: 'frame_num x y', one per line). Overrides --fovea-gaze.
+	Negative coordinates in a line mean frame center, same as --fovea-gaze.
 
 .. vim: noet
