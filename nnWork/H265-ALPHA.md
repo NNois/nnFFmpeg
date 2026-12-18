@@ -1,7 +1,9 @@
 # H.265 / HEVC avec canal alpha
 
-Support de l'alpha HEVC via un **x265 buildé maison** (`ENABLE_ALPHA=ON`, multilib
-8+10+12 bits), car le paquet MSYS2 `x265` n'a ni l'alpha ni le multilib.
+La bibliothèque x265 4.4 de la branche 9 encode en 8, 10 et 12 bits.
+Pour la transparence, FFmpeg accepte `yuva420p` (8 bits) et
+`yuva420p10le` (10 bits). Les deux formats sont testés par encodage,
+décodage et comparaison du plan alpha dans `nnWork/test-broadcast.py`.
 
 > **FFmpeg 9.1** gère le décodage multicouche et le contournement pour
 > VideoToolbox. L’encodage 8 et 10 bits utilise x265 avec alpha et multilib.
@@ -258,17 +260,25 @@ problème invisible tant qu'on ne déploie pas.
 
 ---
 
-## Notes
+## Après une mise à jour MSYS2
 
-- x265 utilisé sur la branche 9 **4.4** (`X265_BUILD 224`), multilib 8+10+12, shared dans
-  `/mingw64`, source dans `thirdparty/x265`.
-- La 4.2 exporte `ENABLE_ALPHA` dans `x265_config.h` (pas la 4.1), ce qui rend
-  `MAX_LAYERS` cohérent entre FFmpeg et la bibliothèque.
-- `pacman -S mingw-w64-x86_64-x265` ne remplace pas `libx265.dll` (son DLL
-  s'appelle `libx265-215.dll`), mais il **écrase** `x265_config.h`, `x265.pc`,
-  `libx265.dll.a` et `x265.exe`. FFmpeg se reconfigurerait alors sur
-  `X265_BUILD 215` tout en liant une DLL 216. Relancer le script après toute
-  mise à jour du paquet.
-- `build-msys-shared.sh` fait un préflight x265 et signale un x265 non-multilib.
-- Autres formats à alpha disponibles : ProRes 4444, VP9/WebM, FFV1, et côté
-  textures GPU **Hap Alpha / Hap M** (voir [HAP.md](HAP.md)).
+La version MINGW64 de x265 4.4-1 fournit les trois profondeurs mais son
+`x265_config.h` fixe `ENABLE_ALPHA` à 0. Le numéro de version et la présence
+du multilib ne suffisent donc pas pour valider l’encodage transparent.
+
+Le paquet utilise `libx265-224.dll`. Notre compilation utilise `libx265.dll`.
+Ces deux DLL cohabitent, mais les en-têtes, la bibliothèque d’import,
+`x265.pc` et le programme `x265.exe` utilisent les mêmes chemins. Après
+une mise à jour du paquet, relancer `./build-msys-prepare-x265-with-alpha.sh`
+avant de compiler FFmpeg. Pour une compilation locale 4.4 déjà vérifiée,
+`cmake --install thirdparty/x265/build_mingw/8bit --prefix /mingw64`
+réinstalle les fichiers existants.
+
+```bash
+grep -E '^#define (X265_BUILD|ENABLE_ALPHA)' /mingw64/include/x265_config.h
+/mingw64/bin/x265 --version
+/mingw64/bin/x265 --help | grep -- --alpha
+```
+
+Le résultat attendu est `X265_BUILD 224`, `ENABLE_ALPHA 1`,
+`8bit+10bit+12bit` et l’option `--alpha`.

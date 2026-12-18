@@ -43,13 +43,11 @@ pacman -S --needed --noconfirm \
 echo ""
 echo "Step 3: Installing codec libraries..."
 
-# x265 is NEVER taken from MSYS2: the package has neither alpha nor the
-# 8+10+12 bit multilib this fork needs. It is built from source into /mingw64
-# by build-msys-prepare-x265-with-alpha.sh. Detect what is installed so the
-# script never overwrites a good build and only offers the source build when
-# it is actually missing.
+# MSYS2 x265 4.4 is multilib but has ENABLE_ALPHA=0. Check the installed
+# headers and the CLI before accepting the source build.
 X265_OK=false
 if pkg-config --atleast-version=4.4 x265 && \
+   grep -q '^#define ENABLE_ALPHA 1' /mingw64/include/x265_config.h && \
    command -v /mingw64/bin/x265 >/dev/null 2>&1 && \
    /mingw64/bin/x265 --version 2>&1 | grep -q "8bit+10bit+12bit" && \
    /mingw64/bin/x265 --help 2>/dev/null | grep -qi -- "--alpha"; then
@@ -58,8 +56,7 @@ fi
 if pacman -Q mingw-w64-x86_64-x265 >/dev/null 2>&1; then
     echo "⚠️  The MSYS2 package mingw-w64-x86_64-x265 is installed: a future"
     echo "   'pacman -Syu' can overwrite the source-built x265 (alpha + multilib)."
-    echo "   Remove it with: pacman -Rdd mingw-w64-x86_64-x265"
-    echo "   then re-run ./build-msys-prepare-x265-with-alpha.sh"
+    echo "   After an x265 upgrade re-run ./build-msys-prepare-x265-with-alpha.sh"
 fi
 
 # Install all codecs EXCEPT x265 (built from source, see above)

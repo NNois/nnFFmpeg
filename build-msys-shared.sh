@@ -139,6 +139,7 @@ done
 
 # x265 from pacman lacks the alpha path. An older copy also has a different ABI.
 if ! pkg-config --atleast-version=4.4 x265 ||
+   ! grep -q '^#define ENABLE_ALPHA 1' /mingw64/include/x265_config.h ||
    ! /mingw64/bin/x265 --version 2>&1 | grep -q '8bit+10bit+12bit' ||
    ! /mingw64/bin/x265 --help 2>&1 | grep -qi -- '--alpha'; then
     echo "ERROR: run ./build-msys-prepare-x265-with-alpha.sh for x265 4.4 multilib + alpha."

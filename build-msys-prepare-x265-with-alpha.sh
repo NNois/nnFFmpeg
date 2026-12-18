@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build x265 with alpha support for FFmpeg, as a 8+10+12 bit multilib.
-# This replaces the MSYS2 package, which has neither alpha nor multilib.
+# MSYS2 x265 4.4-1 is multilib but built with ENABLE_ALPHA=0.
 #
 # Why multilib matters here: x265 only implements the alpha input path for
 # 8-bit pictures when the library itself is compiled at X265_DEPTH == 8
