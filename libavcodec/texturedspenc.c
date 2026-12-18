@@ -666,10 +666,10 @@ static int rgtc1u_gray_block(uint8_t *dst, ptrdiff_t stride, const uint8_t *bloc
     int x, y;
     uint8_t reorder[64];
 
-    /* Extract red channel as grayscale data */
+    /* Pack one GRAY8 sample per pixel into the DXT5 alpha slots. */
     for (y = 0; y < 4; y++)
         for (x = 0; x < 4; x++)
-            reorder[3 + x * 4 + y * 16] = block[0 + x * 4 + y * stride];
+            reorder[3 + x * 4 + y * 16] = block[x + y * stride];
 
     compress_alpha(dst, 16, reorder);
 

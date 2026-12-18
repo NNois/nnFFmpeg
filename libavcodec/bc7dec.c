@@ -674,6 +674,8 @@ bool detexDecompressBlockBPTC(const uint8_t * DETEX_RESTRICT bitstring, uint32_t
 	int partition_set_id = 0;
 	if (mode_has_partition_bits[mode]) {
 		nu_subsets = GetNumberOfSubsets(mode);
+		if (nu_subsets > 3)
+			return false;
 		partition_set_id = ExtractPartitionSetID(&block, mode);
 	}
 	int rotation = ExtractRotationBits(&block, mode);
@@ -684,7 +686,7 @@ bool detexDecompressBlockBPTC(const uint8_t * DETEX_RESTRICT bitstring, uint32_t
 	int alpha_index_bitcount = GetAlphaIndexBitcount(mode, index_selection_bit);
 	int color_index_bitcount = GetColorIndexBitcount(mode, index_selection_bit);
 
-	uint8_t endpoint_array[3 * 2 * 4];	// Max. 3 subsets.
+	uint8_t endpoint_array[3 * 2 * 4] = { 0 };	// Max. 3 subsets.
 	ExtractEndpoints(mode, nu_subsets, &block, endpoint_array);
 	FullyDecodeEndpoints(endpoint_array, nu_subsets, mode, &block);
 

@@ -86,6 +86,9 @@ static int hap_get_supported_config(const AVCodecContext *avctx,
             AV_PIX_FMT_NONE
         };
         static const enum AVPixelFormat pix_fmts_other[] = {
+            AV_PIX_FMT_RGBA, AV_PIX_FMT_NONE
+        };
+        static const enum AVPixelFormat pix_fmts_hapa[] = {
             AV_PIX_FMT_RGBA, AV_PIX_FMT_GRAY8,
             AV_PIX_FMT_NONE
         };
@@ -94,6 +97,8 @@ static int hap_get_supported_config(const AVCodecContext *avctx,
 
         if (ctx && ctx->opt_tex_fmt == HAP_FMT_BPTC_UF)
             fmts = pix_fmts_haph;
+        else if (ctx && ctx->opt_tex_fmt == HAP_FMT_RGTC1)
+            fmts = pix_fmts_hapa;
 
         *out = fmts;
         if (out_num) {
@@ -714,7 +719,12 @@ static av_cold int hap_init(AVCodecContext *avctx)
         ctx->enc[0].tex_ratio = 8;
         avctx->codec_tag = MKTAG('H', 'a', 'p', 'A');
         avctx->bits_per_coded_sample = 8;
-        ctx->enc[0].tex_funct = dxtc.rgtc1u_gray_block;
+        if (avctx->pix_fmt == AV_PIX_FMT_GRAY8) {
+            ctx->enc[0].raw_ratio = TEXTURE_BLOCK_W;
+            ctx->enc[0].tex_funct = dxtc.rgtc1u_gray_block;
+        } else {
+            ctx->enc[0].tex_funct = dxtc.rgtc1u_alpha_block;
+        }
         break;
     case HAP_FMT_HAPM:
         /* HapM uses two textures: DXT5-YCoCg (16 bytes) + RGTC1 alpha (8 bytes) */
