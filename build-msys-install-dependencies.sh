@@ -94,6 +94,7 @@ echo ""
 echo "Step 5: Installing Vulkan libraries..."
 pacman -S --needed --noconfirm \
     mingw-w64-x86_64-vulkan-headers \
+    mingw-w64-x86_64-spirv-headers \
     mingw-w64-x86_64-vulkan-loader \
     mingw-w64-x86_64-shaderc \
     mingw-w64-x86_64-libplacebo

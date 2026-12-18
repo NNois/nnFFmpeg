@@ -22,7 +22,8 @@ FLOCON_DIR="${FLOCON_DIR:-/c/AD/AdFlocon/libs/ffmpeg/win64}"
 # so its dependencies can only be resolved correctly from the destination
 # directory, once those DLLs are in place.
 MPV_SRC="${MPV_SRC:-/c/ff/mpv}"
-MPV_BUILD_DIR="${MPV_BUILD_DIR:-$MPV_SRC/build}"
+# The previous mpv build imports avcodec-62.dll. Keep one build per worktree.
+MPV_BUILD_DIR="${MPV_BUILD_DIR:-$PWD/build-mpv}"
 MPV_EXE="$MPV_BUILD_DIR/mpv.exe"
 MPV_COM="$MPV_BUILD_DIR/mpv.com"
 
@@ -50,17 +51,24 @@ if [ -z "$DEST_DIR" ] && [ -f "$MPV_SRC/build-mpv.sh" ]; then
     echo
     if [[ $REPLY =~ ^[Yy]$ ]]; then
         echo ""
-        ( cd "$MPV_SRC" && ./build-mpv.sh )
+        FFMPEG_SRC="$PWD" FFMPEG_PREFIX="$(realpath "$FFMPEG_PREFIX")" \
+            MPV_BUILD_DIR="$MPV_BUILD_DIR" "$MPV_SRC/build-mpv.sh" "$MPV_SRC"
         echo ""
     fi
 fi
 
 if [ -f "$MPV_EXE" ]; then
+    # An explicitly supplied mpv must import the same libavcodec major.
+    avcodec_dll=$(objdump -p "$MPV_EXE" | awk '/DLL Name: avcodec-[0-9]+\.dll/ { print $3 }')
+    if [ -z "$avcodec_dll" ] || [ ! -f "$FFMPEG_BIN/$avcodec_dll" ]; then
+        echo "ERROR: mpv needs ${avcodec_dll:-an unknown libavcodec}. Rebuild it against $FFMPEG_BIN."
+        exit 1
+    fi
     echo "mpv found, will be bundled: $MPV_EXE"
     echo "  built $(date -r "$MPV_EXE" '+%Y-%m-%d %H:%M')"
 else
     echo "mpv not built — bundling FFmpeg only."
-    echo "  (build it with: cd $MPV_SRC && ./build-mpv.sh)"
+    echo "  Run this script without arguments to rebuild mpv against this FFmpeg."
 fi
 echo ""
 

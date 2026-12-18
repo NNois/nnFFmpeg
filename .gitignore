@@ -40,6 +40,7 @@ nul
 /.version
 /build/
 /build-msvc/
+/build-mpv/
 /thirdparty/basis_universal/build_mingw/
 /thirdparty/basis_universal/build/
 /thirdparty/ndisdk/build_mingw/

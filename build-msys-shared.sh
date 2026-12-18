@@ -37,8 +37,8 @@ if [ -f "$BINK2SDK_ROOT/build_mingw/libbink2sdk.a" ]; then
     BINK2SDK_LIBS="-lbink2sdk"
     echo "bink2sdk found: $BINK2SDK_ROOT/build_mingw/libbink2sdk.a"
 else
-    echo "WARNING: bink2sdk not built. Bink2 decoder will use built-in (no deblocking)."
-    echo "  Run ./build-msys-prepare-bink2sdk.sh to build it."
+    echo "ERROR: Bink2 requires the RAD SDK. Run ./build-msys-prepare-bink2sdk.sh first."
+    exit 1
 fi
 
 NDISDK_ROOT="${NDISDK_ROOT:-$PWD/thirdparty/ndisdk}"
@@ -271,28 +271,29 @@ echo ""
     --extra-libs="$BASISU_LIBS $BINK2SDK_LIBS"
 
 echo ""
-echo "Step 3: Verifying NVENC, HAP, Bink2 and drawtext are enabled..."
-for feature in FFNVCODEC NVENC H264_NVENC_ENCODER; do
+echo "Step 3: Checking Broadcast Edition features..."
+features=(FFMPEG FFPROBE FFPLAY FFNVCODEC NVENC H264_NVENC_ENCODER
+          HAP_ENCODER HAP_DECODER BINK2_DECODER DRAWTEXT_FILTER
+          KTX2_ENCODER KTX2_DECODER IMAGE_KTX2_PIPE_DEMUXER
+          LIBX265_ENCODER HEVC_DECODER LIBWEBP_ENCODER
+          LIBVPX_VP8_ENCODER LIBVPX_VP8_DECODER LIBVPX_VP9_ENCODER LIBVPX_VP9_DECODER)
+if [ -n "$NDISDK_ENABLE" ]; then features+=(LIBNDI_NEWTEK_INDEV LIBNDI_NEWTEK_OUTDEV); fi
+if [ -n "$DECKLINK_ENABLE" ]; then features+=(DECKLINK_INDEV DECKLINK_OUTDEV); fi
+if [ -n "$PLACEBO_ENABLE" ]; then features+=(LIBPLACEBO_FILTER); fi
+if [ -n "$RTXVSR_ENABLE" ]; then features+=(SR_RTX_FILTER); fi
+for feature in "${features[@]}"; do
     if ! grep -q "^CONFIG_$feature=yes$" ffbuild/config.mak; then
-        echo "ERROR: CONFIG_$feature is disabled; refusing a build without NVENC."
+        echo "ERROR: CONFIG_$feature was disabled by configure."
         exit 1
     fi
 done
-grep -q "CONFIG_HAP_ENCODER=yes" ffbuild/config.mak && echo "✓ HAP encoder enabled" || echo "✗ HAP encoder NOT enabled"
-grep -q "CONFIG_HAP_DECODER=yes" ffbuild/config.mak && echo "✓ HAP decoder enabled" || echo "✗ HAP decoder NOT enabled"
-grep -q "CONFIG_BINK2_DECODER=yes" ffbuild/config.mak && echo "✓ Bink2 decoder enabled" || echo "✗ Bink2 decoder NOT enabled"
-for feature in KTX2_ENCODER KTX2_DECODER IMAGE_KTX2_PIPE_DEMUXER; do
-    if ! grep -q "^CONFIG_$feature=yes$" ffbuild/config.mak; then
-        echo "ERROR: CONFIG_$feature is disabled; refusing a build without KTX2."
-        exit 1
-    fi
-done
-echo "✓ KTX2 encoder, decoder and pipe demuxer enabled"
-if ! grep -q "^CONFIG_DRAWTEXT_FILTER=yes$" ffbuild/config.mak; then
-    echo "ERROR: CONFIG_DRAWTEXT_FILTER is disabled; refusing a build without drawtext."
-    exit 1
+echo "Enabled: ${features[*]}"
+
+# git describe can pick an 8.x tag from the other parent of a release merge.
+export REVISION="n$(<RELEASE)"
+if commit=$(git rev-parse --short HEAD 2>/dev/null); then
+    REVISION="$REVISION-g$commit"
 fi
-echo "✓ drawtext filter enabled"
 
 echo ""
 echo "Step 4: Building FFmpeg..."
