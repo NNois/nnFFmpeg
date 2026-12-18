@@ -1,4 +1,14 @@
-# FFmpeg README
+# nnBroadcastEdition-9 — FFmpeg 9.1
+
+Cette branche reprend les codecs, filtres et périphériques de `nnBroadcastEdition-8`
+sur le tag FFmpeg `n9.1`. Le [guide de compilation MSYS2 MINGW64](nnWork/README.md)
+décrit les SDK à préparer, le paquet Windows et les tests d’encodage et de décodage.
+
+**Compatibilité Windows** — Les applications qui chargent les DLL de FFmpeg 8
+doivent être recompilées pour FFmpeg 9. Le script de copie utilise un répertoire
+mpv distinct et vérifie la version de `avcodec` avant de l’inclure.
+
+## FFmpeg
 
 FFmpeg is a collection of libraries and tools to process multimedia content
 such as audio, video, subtitles and related metadata.

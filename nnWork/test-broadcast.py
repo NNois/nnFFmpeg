@@ -90,6 +90,9 @@ def test_ktx2(folder):
     check(struct.unpack_from("<II", raw, 40) == (7, 2), "KTX2 mip count / Zstandard")
     check(probe(path)["display_aspect_ratio"] == "5:3", "KTX2 display aspect")
     check_alpha(decode(path)[3::4], "KTX2")
+    # Detection by signature also has to work with no file extension.
+    check("ktx2_pipe" in run("ffprobe", "-show_entries", "format=format_name",
+                            "-i", "pipe:0", data=raw).decode(), "KTX2 pipe probe")
     check(len(decode(path, "-mip_level", "3")) == 8 * 8 * 4, "KTX2 mip 3")
     opaque = folder / "opaque.ktx2"
     encode(opaque, "-zstd_level", "0", "-update", "1", data=bytes((17, 44, 99, 255)) * PIXELS)
@@ -103,6 +106,7 @@ def test_alpha(folder):
                              "-x265-params", "log-level=error:pools=2"]),
         ("libvpx", ".webm", ["-auto-alt-ref", "0"]),
         ("libvpx-vp9", ".webm", ["-lossless", "1"]),
+        ("libwebp", ".webp", ["-lossless", "1"]),
     ]:
         path = folder / (codec + ext)
         # No forced alpha format: exercise automatic selection of both the
@@ -112,7 +116,22 @@ def test_alpha(folder):
         print("OK", codec, "alpha")
 
 
+def test_hevc10(folder):
+    # ffprobe reports the base layer. Check the actual decoded 10-bit plane.
+    path = folder / "alpha10.mov"
+    plane = [a * 4 for a in ALPHA]
+    samples = struct.pack("<H", 400) * PIXELS + struct.pack("<H", 512) * (PIXELS // 2)
+    samples += struct.pack(f"<{PIXELS}H", *plane)
+    encode(path, "-c:v", "libx265", "-preset", "ultrafast", "-tag:v", "hvc1",
+           "-x265-params", "log-level=error:pools=2", fmt="yuva420p10le", data=samples)
+    check(probe(path)["pix_fmt"] in ("yuv420p10le", "yuva420p10le"), "HEVC depth")
+    result = struct.unpack(f"<{PIXELS}H", decode(path, fmt="gray10le", vf="alphaextract"))
+    error = max(abs(a - b) for a, b in zip(result, plane))
+    check(error <= 24, f"HEVC 10-bit: max alpha error {error}")
+    print("OK libx265 10-bit alpha")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="ff-broadcast-") as tmp:
-        for test in (test_hap, test_ktx2, test_alpha):
+        for test in (test_hap, test_ktx2, test_alpha, test_hevc10):
             test(Path(tmp))

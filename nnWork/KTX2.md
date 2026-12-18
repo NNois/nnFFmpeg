@@ -66,8 +66,8 @@ ffprobe -v verbose photo.ktx2             # les clés et le nombre de niveaux
 - Lecture seule du BC7 2D (pas de tableau, de cube ni de profondeur, pas de Basis/UASTC) : un autre KTX2 est refusé
   avec un message clair.
 - Un fichier est reconnu par son extension (`image2`) **et par son contenu** (`ktx2_pipe`, l'identifiant de 12 octets).
-- mpv n'a **pas** besoin d'être recompilé : `AV_CODEC_ID_KTX2` est ajouté après `AV_CODEC_ID_BINKVIDEO2`, aucun
-  identifiant existant ne bouge.
+- En passant de la branche 8 à la 9, recompiler mpv avec les DLL FFmpeg 9.
+  Les identifiants privés Bink2 et KTX2 suivent les codecs vidéo officiels de la 9.1.
 
 ## Vérifié
 

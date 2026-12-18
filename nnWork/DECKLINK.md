@@ -64,6 +64,10 @@ ffmpeg -re -i entree.mov \
 La sortie DeckLink attend des frames non compressées à une cadence/format
 compatibles avec la carte ; adapter `-s`, `-r`, `-pix_fmt` en amont.
 
+Sur une carte avec keyer, utiliser `-pix_fmt bgra -keyer external` pour séparer
+Fill et Key sur deux sorties, ou `-pix_fmt bgra -keyer internal` pour incruster
+sur l’entrée SDI. `-keyer_level` règle le niveau de 0 à 255.
+
 Options de sortie utiles : `-preroll`, `-duplex_mode`, `-timing_offset`.
 
 ---
@@ -86,8 +90,8 @@ Options de sortie utiles : `-preroll`, `-duplex_mode`, `-timing_offset`.
     Windows, `widl` génère **tout** dans le seul `DeckLinkAPI.h` (car
     `DeckLinkAPI.idl` `#include` les `.idl` versionnés). Le script prepare écrit
     donc un shim `DeckLinkAPI_v14_2_1.h` qui redirige vers `DeckLinkAPI.h`.
-  - ⚠️ Cette combinaison (widl + interfaces versionnées + SDK 16) n'a pas encore
-    été validée à la compilation — à confirmer au premier build.
+  - La compilation MINGW64 avec le SDK 16 a été vérifiée sous FFmpeg 9.1.
+    La validation du signal Fill + Key nécessite une carte compatible.
 - **Threads** : la build utilise `--disable-w32threads --enable-pthreads`
   (winpthreads). C'est **obligatoire** pour DeckLink : les devices sont en C++
   et incluent `libavutil/thread.h` ; le chemin par défaut `w32threads`

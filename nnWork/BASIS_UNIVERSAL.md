@@ -54,6 +54,6 @@ Ce script :
 
 - Lib **statique** → aucun DLL runtime à bundler.
 - Thread-safe au niveau bloc (`fast_pack_bc7_*`, `astc_hdr_4x4_enc_block()`).
-- Checkout basis_universal non versionné ; `build_mingw/` ignoré par git.
+- Les sources sont versionnées dans `thirdparty/basis_universal/`. Git ignore `build_mingw/`.
 - La qualité BC6H (ASTC HDR → BC6H) peut différer légèrement de l'ancien
   ISPCTextureCompressor (algorithme plus moderne) — c'est attendu.

@@ -42,9 +42,10 @@ Le conteneur habituel est MOV/MP4 (`.mov`).
 | `-chunks` | 1 | toutes | Découpe en N chunks pour décodage multi-thread. |
 | `-compressor` | `snappy` | toutes | 2ᵉ passe : `snappy` ou `none`. |
 
-**Pixel formats d'entrée** : `rgba` (ou `gray8` pour l'alpha-only) pour toutes
-les variantes SDR ; `rgbf16` / `rgba64le` / `rgba64be` pour **Hap HDR**.
-Utiliser `format=` en amont pour convertir.
+**Formats d’entrée** — Les variantes SDR utilisent `rgba`. HapA prend le canal
+alpha de `rgba` ou un masque `gray` à un octet par pixel. HapH accepte les formats
+flottants `gbrpf32`, `gbrapf32`, `gbrpf16`, `gbrapf16` et `rgbf16`. Garder les
+valeurs flottantes de la source pour préserver les hautes lumières au-delà de 1.
 
 ---
 
@@ -85,19 +86,17 @@ ffmpeg -i in.mov -c:v hap -format hap_q -chunks 4 out.mov
 
 ## Décodage
 
-Le décodeur `hap` gère toutes les variantes (Hap1/5/Y/M/A/7). Exemple :
+Le décodeur `hap` gère toutes les variantes (Hap1/5/Y/M/A/7/H). Exemple :
 ```bash
 ffmpeg -i out_hap7.mov -pix_fmt rgba frame_%04d.png
 ```
-> `HapH` (BC6H HDR) : les MOV tags sont reconnus mais le **décodage HDR** n'est
-> pas implémenté côté FFmpeg (encode only).
+`HapH` se décode en `rgbf16` (RGB demi-précision).
 
 ---
 
 ## Notes
 
-- **Hap R / BC7** : l'encodeur (bc7enc via basis_universal) produit les modes
-  1/5/6/7. Le décodeur BC7 de FFmpeg gère ces modes ; modes 0/2/3/4 = TODO.
+- **Hap R / BC7** — Le décodeur accepte les modes 0 à 7.
 - **Hap R, alpha d'un bloc opaque = 255 exactement** (27 novembre 2026) : aux
   qualités 3 et 4, basis_universal (`cPackBC7FlagPBitOptMode6`) laissait un alpha
   de 254 sur une partie des blocs opaques — 28,6 % des pixels d'une photo opaque

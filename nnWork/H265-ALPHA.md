@@ -3,16 +3,9 @@
 Support de l'alpha HEVC via un **x265 buildé maison** (`ENABLE_ALPHA=ON`, multilib
 8+10+12 bits), car le paquet MSYS2 `x265` n'a ni l'alpha ni le multilib.
 
-> ✅ **État (2026-09-04) : décodage OK, encodage OK.**
-> Le décodage multi-couche est arrivé en amont dans FFmpeg et fonctionne
-> nativement sur cette build 8.1.2 pour les flux conformes. Les fichiers
-> **Apple/VideoToolbox** exigent en plus un patch local, absent de toute 8.1.x
-> (voir *Fichiers Apple*). L'encodage exige un x265 **multilib**, sinon l'alpha
-> 8 bits est silencieusement corrompu (voir *Pourquoi le multilib*).
-
-Les notes de [README_HEVC-Alpha.md](README_HEVC-Alpha.md) décrivent l'état de
-janvier 2026 et une roadmap d'implémentation du décodage : **obsolètes**,
-gardées pour l'historique. Le décodeur amont fait déjà le travail.
+> **FFmpeg 9.1** gère le décodage multicouche et le contournement pour
+> VideoToolbox. L’encodage 8 et 10 bits utilise x265 avec alpha et multilib.
+> Le [plan de janvier 2026](HEVC-Alpha.md) est conservé pour l’historique.
 
 ---
 
@@ -148,7 +141,7 @@ couche 1 directement dans le plan 3 de la frame de base.
 Le décodage matériel (dxva2/d3d11va/vulkan) porte sur la couche de base ; le
 chemin alpha testé est logiciel.
 
-### Fichiers Apple / VideoToolbox — patch requis
+### Fichiers Apple / VideoToolbox — correctif intégré
 
 Apple est de très loin le premier producteur de HEVC-alpha (iPhone, Final Cut,
 Motion, exports macOS), mais ses premières versions génèrent des extensions VPS
@@ -160,9 +153,8 @@ et se contente d'un avertissement :
 pixfmt:yuv420p              <-- l'alpha a disparu, la vidéo se lit normalement
 ```
 
-Le correctif amont existe en **FFmpeg 9.0** mais **n'est pas rétroporté** dans la
-branche `release/8.1` : aucune 8.1.x ne l'aura jamais. Il est donc appliqué ici
-en local : [0001-hevc-alpha-videotoolbox-workaround.patch](0001-hevc-alpha-videotoolbox-workaround.patch).
+FFmpeg 9.1 intègre déjà le correctif. Le [patch de la branche 8](0001-hevc-alpha-videotoolbox-workaround.patch)
+reste disponible pour l’historique. Ne pas le réappliquer sur cette branche.
 
 Trois modifications dans `libavcodec/hevc/ps.c` :
 - deux `AVERROR_INVALIDDATA` → `AVERROR_PATCHWELCOME` dans `decode_vps_ext()`,
