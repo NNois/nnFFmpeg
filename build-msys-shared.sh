@@ -285,6 +285,11 @@ echo ""
 # libvpx 1.15 ended up next to an FFmpeg built against 1.17 ("ABI version
 # mismatch"). Force /mingw64/bin first, scan recursively (exes + DLLs already
 # copied) and overwrite whatever differs from MINGW64.
+# MSYS2 sdl2-compat loads SDL3.dll at runtime, so ldd may never see it.
+# Copy it before the recursive scan to pick up any dependencies of SDL3 too.
+if grep -aiq 'SDL3[.]dll' /mingw64/bin/SDL2.dll; then
+    cp -v /mingw64/bin/SDL3.dll "$FFMPEG_BIN/"
+fi
 DLL_COUNT=0
 pass=0
 added=1

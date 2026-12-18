@@ -81,7 +81,7 @@ echo "Step 4: Installing additional libraries..."
 pacman -S --needed --noconfirm \
     mingw-w64-x86_64-openexr \
     mingw-w64-x86_64-libwebp \
-    mingw-w64-x86_64-SDL2 \
+    mingw-w64-x86_64-sdl2-compat \
     mingw-w64-x86_64-zlib \
     mingw-w64-x86_64-bzip2 \
     mingw-w64-x86_64-zimg \
@@ -135,7 +135,7 @@ echo ""
 echo "  Additional Libraries:"
 echo "    - OpenEXR (EXR support)"
 echo "    - libwebp (WebP support)"
-echo "    - SDL2 (video playback for ffplay)"
+echo "    - SDL2 API via sdl2-compat and SDL3 (ffplay)"
 echo "    - zlib & bzip2 (compression)"
 echo "    - zimg (zscale filter for high-quality scaling)"
 echo "    - libsrt (Secure Reliable Transport protocol)"

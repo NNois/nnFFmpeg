@@ -176,6 +176,14 @@ copy_bundle() {
     copy_own_dlls "$dest"
 
     echo ""
+    # sdl2-compat can open SDL3 dynamically. Older, native SDL2 needs no SDL3.
+    if [ ! -f "$dest/SDL2.dll" ]; then
+        cp -v /mingw64/bin/SDL2.dll "$dest/"
+    fi
+    if grep -aiq 'SDL3[.]dll' "$dest/SDL2.dll" && [ ! -f "$FFMPEG_BIN/SDL3.dll" ]; then
+        cp -v /mingw64/bin/SDL3.dll "$dest/"
+    fi
+
     echo "Copying third-party DLLs from MINGW64..."
     copy_mingw_deps "$dest"
 
@@ -193,16 +201,6 @@ copy_bundle() {
         rm -rf "$dest/shaders"
         cp -r "$FFMPEG_BIN/shaders" "$dest/"
         echo "Copied shaders/ ($(find "$dest/shaders" -type f | wc -l) files)"
-    fi
-
-    # Ensure SDL2.dll is included for ffplay (not linked by ffprobe)
-    if [ ! -f "$dest/SDL2.dll" ]; then
-        for sdl in /mingw64/bin/SDL2.dll /c/msys64/mingw64/bin/SDL2.dll; do
-            if [ -f "$sdl" ]; then
-                cp -v "$sdl" "$dest/"
-                break
-            fi
-        done
     fi
 }
 
