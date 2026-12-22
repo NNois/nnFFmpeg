@@ -24,6 +24,7 @@ FLOCON_DIR="${FLOCON_DIR:-/c/AD/AdFlocon/libs/ffmpeg/win64}"
 MPV_SRC="${MPV_SRC:-/c/ff/mpv}"
 # Recreate mpv alongside its matching FFmpeg ABI on every full build.
 MPV_BUILD_DIR="${MPV_BUILD_DIR:-$PWD/build/mpv}"
+MPV_INSTALL_DIR="${MPV_INSTALL_DIR:-$MPV_BUILD_DIR/install}"
 MPV_EXE="$MPV_BUILD_DIR/mpv.exe"
 MPV_COM="$MPV_BUILD_DIR/mpv.com"
 
@@ -210,7 +211,76 @@ report_dest() {
     echo "✓ Copied to: $dest ($(ls "$dest"/*.dll 2>/dev/null | wc -l) DLLs)"
     ls -lh "$dest"/{ffmpeg.exe,ffplay.exe,ffprobe.exe,mpv.exe,mpv.com,*.dll} 2>/dev/null | awk '{print "  " $9 " (" $5 ")"}'
     echo ""
-    verify_bundle "$dest" || BUNDLE_INCOMPLETE=1
+}
+
+# Flocon builds native code against the exact FFmpeg installation we ship.
+# Check both import formats before touching its runtime directory.
+FFMPEG_LIBS=(avcodec avdevice avfilter avformat avutil swresample swscale)
+check_flocon_sdk() {
+    local lib headers major dll archive
+    for lib in "${FFMPEG_LIBS[@]}"; do
+        headers="$FFMPEG_PREFIX/include/lib$lib"
+        if [ ! -s "$headers/$lib.h" ] || [ ! -s "$headers/version.h" ]; then
+            echo "Missing FFmpeg headers in $headers" >&2
+            return 1
+        fi
+        # libavutil defines its major in version.h, the others in version_major.h.
+        major=$(awk -v key="LIB${lib^^}_VERSION_MAJOR" '$2 == key { print $3; exit }' "$headers"/version*.h)
+        dll="$lib-$major.dll"
+        if [[ ! "$major" =~ ^[0-9]+$ ]] || [ ! -s "$FFMPEG_BIN/$dll" ]; then
+            echo "No shared DLL matching $headers in $FFMPEG_BIN" >&2
+            return 1
+        fi
+        for archive in "$FFMPEG_BIN/$lib.lib" "$FFMPEG_PREFIX/lib/lib$lib.dll.a"; do
+            if [ ! -s "$archive" ] || [ "$(dlltool -I "$archive")" != "$dll" ]; then
+                echo "Missing or incompatible import library $archive (expected $dll)" >&2
+                return 1
+            fi
+        done
+    done
+}
+
+copy_flocon_sdk() {
+    local ff="$1/ffmpeg/win64" mpv="$1/mpv/win64" lib
+    mkdir -p "$ff/bin" "$ff/lib"
+    for lib in "${FFMPEG_LIBS[@]}"; do
+        mkdir -p "$ff/include/lib$lib"
+        cp "$FFMPEG_PREFIX/include/lib$lib/"*.h "$ff/include/lib$lib/"
+        cp "$FFMPEG_BIN/$lib.lib" "$ff/bin/"
+        cp "$FFMPEG_PREFIX/lib/lib$lib.dll.a" "$ff/lib/"
+    done
+    echo "Copied FFmpeg SDK to $ff"
+
+    # AdPlayer will use libmpv later. Keep its runtime DLL out of this delivery.
+    if [ -s "$MPV_INSTALL_DIR/include/mpv/client.h" ] && [ -s "$MPV_INSTALL_DIR/lib/libmpv.dll.a" ]; then
+        mkdir -p "$mpv/include/mpv" "$mpv/lib"
+        cp "$MPV_INSTALL_DIR/include/mpv/"*.h "$mpv/include/mpv/"
+        cp "$MPV_INSTALL_DIR/lib/libmpv.dll.a" "$mpv/lib/"
+        echo "Copied mpv SDK to $mpv"
+    else
+        echo "Skipping optional mpv SDK (not installed in $MPV_INSTALL_DIR)."
+    fi
+}
+
+deliver_bundle() {
+    local dest="$1" runtime thirdparty=""
+    if [[ "$dest" -ef "$FLOCON_DIR" ]]; then
+        runtime=$(realpath "$dest")
+        # Never walk up from an arbitrary FLOCON_DIR override.
+        if [[ "${runtime,,}" == */libs/ffmpeg/win64 ]]; then
+            thirdparty="${runtime%/*/*/*}/thirdparty"
+            check_flocon_sdk
+        else
+            echo "Skipping SDK export outside the Flocon libs/ffmpeg/win64 layout."
+        fi
+    fi
+    copy_bundle "$dest"
+    report_dest "$dest"
+    if ! verify_bundle "$dest"; then
+        BUNDLE_INCOMPLETE=1
+    elif [ -n "$thirdparty" ]; then
+        copy_flocon_sdk "$thirdparty"
+    fi
     echo ""
 }
 
@@ -228,8 +298,7 @@ offer_copy() {
     read -p "Copy into $label? (y/N): " -n 1 -r
     echo
     if [[ $REPLY =~ ^[Yy]$ ]]; then
-        copy_bundle "$dest"
-        report_dest "$dest"
+        deliver_bundle "$dest"
     else
         echo "Skipping $label (later: $0 \"$dest\")."
         echo ""
@@ -238,8 +307,7 @@ offer_copy() {
 
 if [ -n "$DEST_DIR" ]; then
     # Explicit destination: direct copy, no questions asked.
-    copy_bundle "$DEST_DIR"
-    report_dest "$DEST_DIR"
+    deliver_bundle "$DEST_DIR"
 else
     # AD tools (shared CLI toolbox) then AdFlocon libs/ffmpeg/ (the runtime the
     # app and its NSIS installer embed — mpv.exe there is built separately).

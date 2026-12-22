@@ -70,6 +70,29 @@ Pour copier les binaires déjà compilés vers un dossier de test existant, util
 `./build-msys-copy-with-dlls-shared.sh /chemin/vers/dossier`. Le lecteur lié à
 `avcodec-62.dll` reste réservé à la branche 8. La branche 9 utilise `avcodec-63.dll`.
 
+### Fichiers de compilation pour AdFlocon
+
+Quand la destination choisie correspond à `FLOCON_DIR` (par défaut
+`/c/AD/AdFlocon/libs/ffmpeg/win64`), la copie vérifie les bibliothèques d’import
+des sept familles FFmpeg avec `dlltool`. Elle place les en-têtes dans
+`thirdparty/ffmpeg/win64/include`, les `.lib` dans `bin` et les `.dll.a` dans `lib`
+sous ce même répertoire `win64`. Tous proviennent de `FFMPEG_PREFIX`.
+
+Si `MPV_INSTALL_DIR` (par défaut `build/mpv/install`) contient les en-têtes et
+`libmpv.dll.a`, le script les copie dans `thirdparty/mpv/win64` pour AdPlayer.
+Le lecteur actuel reste `mpv.exe`. Le script laisse `libmpv-2.dll` dans le build.
+
+Pour tester les deux exports dans une copie isolée depuis MSYS2 MINGW64,
+après la compilation des deux projets, utiliser un dossier temporaire.
+
+```bash
+test_root=$(mktemp -d)
+runtime="$test_root/libs/ffmpeg/win64"
+mkdir -p "$runtime"
+FLOCON_DIR="$runtime" ./build-msys-copy-with-dlls-shared.sh "$runtime"
+ls "$test_root/thirdparty"
+```
+
 ## What changed
 - HAP: fixed HapQ YCoCg transform, added HapA (alpha-only), added HapR (BC7), added HapH (BC6H HDR encode/decode), and rebuilt HapM (Hap Q Alpha) multi-texture/chunk headers to match the spec. Quality via `-bc7_quality` (HapR) / `-bc6_quality` (HapH), both 0..4. BC7/BC6H now encoded through basis_universal. See [HAP.md](HAP.md).
 - libvpx-vp9: upstream 8.1 advertises experimental alpha formats (yuva422p, yuva444p, gbrap, 10/12-bit alpha) that the encoder then refuses without `-strict experimental`; the automatic pixel format selection picked them for RGBA / 4:4:4 alpha sources (e.g. after `sr_rtx`) and failed. `vp9_get_supported_config` in `libavcodec/libvpxenc.c` now hides them unless strict experimental, so auto-selection falls back to `yuva420p`.
